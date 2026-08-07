@@ -351,6 +351,76 @@ def _is_global_rank_zero() -> bool:
 
 from megatron.core.msc_utils import MultiStorageClientFeature, open_file
 
+# MemRift: Memory-efficient training with compressed weights
+try:
+    from flagscale.compress.memrift.train_hooks import inject_memrift_if_configured
+    MEMRIFT_AVAILABLE = True
+except ImportError:
+    MEMRIFT_AVAILABLE = False
+    inject_memrift_if_configured = None
+
+
+def _memrift_trace(msg: str):
+    """Lightweight trace logging for hang diagnosis (enabled by MEMRIFT_TRACE=1)."""
+    if os.environ.get("MEMRIFT_TRACE", "0") != "1":
+        return
+    try:
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+    except Exception:
+        rank = -1
+    print(f"[MemRiftTrace][rank={rank}] {msg}", flush=True)
+
+
+def _get_memrift_activation_context(model):
+    """
+    Return a context manager for MemRift activation compression if enabled.
+    When memrift_activation_enable is True and model has _memrift_activation_context
+    (injected by inject_memrift_if_configured), the returned context wraps forward+backward
+    so that saved activations are compressed and released on demand.
+    Otherwise returns a no-op nullcontext.
+    """
+    from contextlib import nullcontext
+    args = get_args()
+    if not getattr(args, "memrift_activation_enable", False):
+        return nullcontext()
+    chunk = model[0] if isinstance(model, list) else model
+    if not hasattr(chunk, "_memrift_activation_context"):
+        return nullcontext()
+    return chunk._memrift_activation_context()
+
+
+def _memrift_profiler_on_iter_start():
+    """Signal MemRift memory profiler that a new iteration is starting."""
+    try:
+        from flagscale.compress.memrift.memory_profiler import get_memory_profiler
+        profiler = get_memory_profiler()
+        if profiler is not None:
+            profiler.on_iter_start()
+    except Exception:
+        pass
+
+
+def _memrift_profiler_on_iter_end():
+    """Signal MemRift memory profiler that the iteration (forward+backward) ended."""
+    try:
+        from flagscale.compress.memrift.memory_profiler import get_memory_profiler
+        profiler = get_memory_profiler()
+        if profiler is not None:
+            profiler.on_iter_end()
+    except Exception:
+        pass
+    # Per-iteration cleanup (every rank, every iter): free any residual materialized
+    # base weights — notably the lowest backward layer, which the _unpack release-lag
+    # never frees — and reset backward tracking state. The MEM_PROBE H2 path only runs
+    # this on rank0/iter0, so without this hook the residual would persist in real
+    # training. Safe: base weights are frozen and unused by optimizer.step (LoRA-only).
+    try:
+        from flagscale.compress.memrift import train_hooks as _th
+        for _ldr in getattr(_th, "_LOADERS", []):
+            _ldr.release_all_layers()
+    except Exception:
+        pass
+
 
 def destroy_global_state():
     destroy_global_vars()
@@ -1187,7 +1257,7 @@ def pretrain(
             import flag_gems
         except ImportError:
             raise RuntimeError("Failed to import 'flag_gems'. Please install flag_gems.")
-        
+
         try:
             flag_gems.enable(record=True, once=True, unused=args.flag_gems_unused, path=args.flag_gems_log_path)
         except Exception as e:
@@ -1766,6 +1836,24 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             peft.load_state_dict_post_hooks(model_module)
     ########## FlagScale End ##########
 
+    ######## FLAGSCALE MEMRIFT BEGIN ########
+    # Inject MemRift if configured (after PEFT, before DDP)
+    # MemRift provides memory-efficient training with compressed weights
+    if MEMRIFT_AVAILABLE and inject_memrift_if_configured is not None:
+        try:
+            inject_memrift_if_configured(model, args)
+        except Exception as e:
+            if args.rank == 0:
+                print(f"[MemRift] Warning: Failed to inject MemRift: {e}")
+                import traceback
+                traceback.print_exc()
+    ######## FLAGSCALE MEMRIFT END   ########
+
+    # MEMORY PROBE: after MemRift inject, before TP attrs / cuda() / Float16Module / DDP
+    if args.rank == 0:
+        import torch as _t
+        print(f"[MEM_PROBE] A. after MemRift inject: {_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
+
     # Set tensor model parallel attributes if not set.
     # Only parameters that are already tensor model parallel have these
     # attributes set for them. We should make sure the default attributes
@@ -1799,10 +1887,20 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         for model_module in model:
             model_module.to(cur_platform.current_device())
 
+    # MEMORY PROBE: before Float16Module wrap
+    if args.rank == 0:
+        import torch as _t
+        print(f"[MEM_PROBE] B. before Float16Module: {_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
+
     # Fp16 conversion.
     if args.fp16 or args.bf16:
         config = get_model_config(model[0])
         model = [Float16Module(config, model_module) for model_module in model]
+
+    # MEMORY PROBE: after Float16Module wrap
+    if args.rank == 0:
+        import torch as _t
+        print(f"[MEM_PROBE] C. after Float16Module: {_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
 
     # Materialize tensors on meta device (GPU allocation) if not using FSDP2 and not using Megatron FSDP.
     if args.init_model_with_meta_device and not args.use_torch_fsdp2 and not args.use_megatron_fsdp:
@@ -1870,6 +1968,11 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             # Set bucket_size to infinity if overlap_grad_reduce is False.
             if not ddp_config.overlap_grad_reduce:
                 ddp_config.bucket_size = None
+
+        # MEMORY PROBE: before DDP wrap
+        if args.rank == 0:
+            import torch as _t
+            print(f"[MEM_PROBE] D. before DDP wrap: {_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
 
         # Setup stream for ddp initialization. The side-stream may be necessary for cuda graph
         #  capture support with DDP, but we sync it with the current stream to avoid races.
@@ -2019,6 +2122,11 @@ def setup_model_and_optimizer(
     model = get_model(model_provider_func, model_type, wrap_with_ddp=wrap_with_ddp)
     unwrapped_model = unwrap_model(model)
 
+    # MEMORY PROBE: after get_model (DDP wrap done), before optimizer
+    if args.rank == 0:
+        import torch as _t
+        print(f"[MEM_PROBE] E. after get_model (DDP done), before optimizer: {_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
+
     one_logger and one_logger.log_metrics({"app_build_optimzer_start_time": one_logger_utils.get_timestamp_in_ms()})
     if skip_optimizer:
         optimizer, opt_param_scheduler = None, None
@@ -2069,6 +2177,11 @@ def setup_model_and_optimizer(
                 layer_wise_distributed_optimizer='dist' in config.optimizer,
             )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
+
+    # MEMORY PROBE: after optimizer setup
+    if args.rank == 0:
+        import torch as _t
+        print(f"[MEM_PROBE] F. after optimizer setup: {_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
 
     one_logger and one_logger.log_metrics({"app_build_optimzer_finish_time": one_logger_utils.get_timestamp_in_ms()})
 
@@ -2217,7 +2330,9 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     while rerun_state_machine.should_run_forward_backward(data_iterator):
         # Set grad to zero.
         for model_chunk in model:
-            model_chunk.zero_grad_buffer()
+            # zero_grad_buffer() is for DistributedOptimizer's contiguous grad buffer; only needed when using it.
+            if get_args().use_distributed_optimizer and hasattr(model_chunk, 'zero_grad_buffer'):
+                model_chunk.zero_grad_buffer()
             # If saving main_grads in this iteration, then all-reduce instead of reduce-scatter.
             model_chunk.force_all_reduce = save_wgrads_in_this_iteration
         optimizer.zero_grad()
@@ -2251,6 +2366,20 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
                         optim_instance._copy_main_params_to_param_buffer()
 
         # Forward pass.
+        # MemRift: profiler iteration boundary + activation compression context
+        _memrift_trace(
+            f"train_step: enter fwd_bwd (iter={getattr(args, 'curr_iteration', -1)}, "
+            f"num_microbatches={get_num_microbatches()}, memrift_act={getattr(args, 'memrift_activation_enable', False)})"
+        )
+        _memrift_profiler_on_iter_start()
+
+        # MEM_PROBE: before forward+backward
+        if args.rank == 0 and getattr(args, 'curr_iteration', 0) == 0:
+            import torch as _t
+            _t.cuda.synchronize()
+            _t.cuda.reset_peak_memory_stats()
+            print(f"[MEM_PROBE] G. before fwd+bwd (iter 0): allocated={_t.cuda.memory_allocated()/1024**2:.1f} MB (peak reset)", flush=True)
+
         if save_dgrads_in_this_iteration:
             enable_dgrad_logging(model, args.save)
         with OptionalSectionContext(
@@ -2259,18 +2388,20 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
             enabled=should_profile_straggler,
             profile_cuda=profile_cuda,
         ):
-            losses_reduced = forward_backward_func(
-                forward_step_func=forward_step_func,
-                data_iterator=data_iterator,
-                model=model,
-                num_microbatches=get_num_microbatches(),
-                seq_length=args.seq_length,
-                micro_batch_size=args.micro_batch_size,
-                decoder_seq_length=args.decoder_seq_length,
-                forward_only=False,
-                adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
-                force_all_reduce=save_wgrads_in_this_iteration,
-            )
+            # MemRift: wrap forward+backward so saved activations are compressed/released on demand.
+            with _get_memrift_activation_context(model):
+                losses_reduced = forward_backward_func(
+                    forward_step_func=forward_step_func,
+                    data_iterator=data_iterator,
+                    model=model,
+                    num_microbatches=get_num_microbatches(),
+                    seq_length=args.seq_length,
+                    micro_batch_size=args.micro_batch_size,
+                    decoder_seq_length=args.decoder_seq_length,
+                    forward_only=False,
+                    adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
+                    force_all_reduce=save_wgrads_in_this_iteration,
+                )
         if save_dgrads_in_this_iteration:
             save_dgrads(iteration + 1)
             disable_dgrad_logging()
@@ -2278,6 +2409,95 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         # Reset force_all_reduce field.
         for model_chunk in model:
             model_chunk.force_all_reduce = False
+
+        # MEM_PROBE: after forward+backward, before optimizer
+        if args.rank == 0 and getattr(args, 'curr_iteration', 0) == 0:
+            import torch as _t
+            _t.cuda.synchronize()
+            print(f"[MEM_PROBE] H. after fwd+bwd, before optimizer: allocated={_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
+            try:
+                from flagscale.compress.memrift.activation_compression import (
+                    _pack_diag_total, _pack_diag_placeholder, _pack_diag_other
+                )
+                print(f"[MEM_PROBE] H_diag. _pack called total={_pack_diag_total[0]}, "
+                      f"weight placeholders made={_pack_diag_placeholder[0]}, "
+                      f"other tensors={_pack_diag_other[0]}", flush=True)
+            except Exception as _e:
+                print(f"[MEM_PROBE] H_diag: failed to import counters: {_e}", flush=True)
+            # Inspect large CUDA tensors via gc — find who pins the 14 GB
+            try:
+                import gc
+                gc.collect()
+                big = []
+                for o in gc.get_objects():
+                    try:
+                        if isinstance(o, _t.Tensor) and o.is_cuda:
+                            sz = o.numel() * o.element_size()
+                            if sz >= 50 * 1024 * 1024:  # >= 50 MB
+                                big.append((sz, tuple(o.shape), str(o.dtype), o.data_ptr()))
+                    except ReferenceError:
+                        continue
+                    except Exception:
+                        continue
+                big.sort(reverse=True)
+                total_big = sum(x[0] for x in big)
+                print(f"[MEM_PROBE] H_big. {len(big)} CUDA tensors >= 50 MB, total={total_big/1024**2:.1f} MB", flush=True)
+                shape_counts = {}
+                for sz, shape, dtype, ptr in big:
+                    key = (shape, dtype)
+                    if key not in shape_counts:
+                        shape_counts[key] = [0, 0, set()]
+                    shape_counts[key][0] += 1
+                    shape_counts[key][1] += sz
+                    shape_counts[key][2].add(ptr)
+                for (shape, dtype), (count, total, ptrs) in sorted(shape_counts.items(), key=lambda x: -x[1][1])[:15]:
+                    uniq = len(ptrs)
+                    uniq_total = uniq * (total // count) if count > 0 else 0
+                    print(f"[MEM_PROBE] H_big.   shape={shape} dtype={dtype}: count={count} uniq_ptr={uniq} total={total/1024**2:.1f} MB uniq_total={uniq_total/1024**2:.1f} MB", flush=True)
+            except Exception as _e:
+                print(f"[MEM_PROBE] H_big: failed: {_e}", flush=True)
+            # MemRift state: how many groups have materialized weights?
+            try:
+                from flagscale.compress.memrift.megatron_dynamic_loader import _PTR2GROUP
+                from flagscale.compress.memrift import train_hooks as _th
+                ldrs = getattr(_th, "_LOADERS", [])
+                ldr = ldrs[0] if ldrs else None
+                print(f"[MEM_PROBE] H_state. len(_PTR2GROUP)={len(_PTR2GROUP)} n_loaders={len(ldrs)}", flush=True)
+                if ldr is not None:
+                    n_total = 0; n_mat = 0; n_cp_alive = 0
+                    by_target = {}
+                    for ly_idx, gmap in ldr.merged_groups.items():
+                        for tgt, grp in gmap.items():
+                            n_total += 1
+                            param = getattr(grp.target_module, grp.target_attr, None) if grp.target_module else None
+                            mat = (param is not None and param.data.numel() > 0)
+                            if mat:
+                                n_mat += 1
+                            cps = sum(1 for cp in grp.components.values() if getattr(cp, "_bf16", None) is not None)
+                            n_cp_alive += cps
+                            short = tgt.split('.')[-1]
+                            by_target.setdefault(short, [0, 0])
+                            by_target[short][0] += 1
+                            if mat: by_target[short][1] += 1
+                    print(f"[MEM_PROBE] H_state. groups total={n_total} materialized={n_mat} cp_bf16_alive={n_cp_alive}", flush=True)
+                    for k, (t, m) in sorted(by_target.items()):
+                        print(f"[MEM_PROBE] H_state.   {k}: total={t} materialized={m}", flush=True)
+                else:
+                    print("[MEM_PROBE] H_state. loader=None", flush=True)
+                # H2: force-release all layers and re-measure
+                if ldr is not None:
+                    import gc
+                    ldr.release_all_layers()
+                    gc.collect()
+                    _t.cuda.empty_cache()
+                    _t.cuda.synchronize()
+                    print(f"[MEM_PROBE] H2. after release_all_layers+empty_cache: allocated={_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
+            except Exception as _e:
+                import traceback
+                print(f"[MEM_PROBE] H_state: failed: {_e}\n{traceback.format_exc()}", flush=True)
+
+        _memrift_profiler_on_iter_end()
+        _memrift_trace("train_step: exit fwd_bwd")
 
     # Checkpoint main_grads.
     if save_wgrads_in_this_iteration:
@@ -2328,14 +2548,30 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         profile_cuda=profile_cuda,
     ):
         timers('optimizer', log_level=1).start(barrier=args.barrier_with_L1_time)
+        _memrift_trace("train_step: optimizer.step begin")
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+
         # get max attention logit for logging and run clip_qk()
         # Part of MuonClip Optimizer step
         log_max_attention_logit = 0
         if args.qk_clip or args.log_max_attention_logit:
             log_max_attention_logit = clip_qk(model, log_max_only=not args.qk_clip)
-    
+
         timers('optimizer').stop()
+        _memrift_trace("train_step: optimizer.step end")
+
+        # MEM_PROBE: after optimizer step
+        if args.rank == 0 and getattr(args, 'curr_iteration', 0) == 0:
+            import torch as _t
+            _t.cuda.synchronize()
+            print(f"[MEM_PROBE] I. after optimizer.step (iter 0): allocated={_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
+            # Force GC and re-check
+            import gc
+            gc.collect()
+            _t.cuda.empty_cache()
+            print(f"[MEM_PROBE] J. after gc.collect+empty_cache: allocated={_t.cuda.memory_allocated()/1024**2:.1f} MB", flush=True)
+            print(f"[MEM_PROBE] K. peak max_memory_allocated this iter: {_t.cuda.max_memory_allocated()/1024**2:.1f} MB", flush=True)
+            print(f"[MEM_PROBE] K. peak max_memory_reserved  this iter: {_t.cuda.max_memory_reserved()/1024**2:.1f} MB", flush=True)
 
     # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
     # so we must gather across mp ranks
