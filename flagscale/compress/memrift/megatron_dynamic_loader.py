@@ -11,23 +11,25 @@ Handles:
 
 Note: This version only supports TP=1 (tensor_model_parallel_size=1).
 """
+
+import concurrent.futures as fut
 import json
 import os
 import struct
 import threading
-import concurrent.futures as fut
 import time
-from typing import Dict, List, Optional, Tuple, Any, Set
+import weakref
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
-from collections import defaultdict
+from typing import Any, Optional
 
 import numpy as np
 import torch
 import torch.nn as nn
-import weakref
 
 try:
     import zstandard as zstd
+
     ZSTD_AVAILABLE = True
 except ImportError:
     ZSTD_AVAILABLE = False
@@ -35,7 +37,7 @@ except ImportError:
 
 # Thread-local decompressor
 _tls = threading.local()
-_PTR2GROUP: Dict[int, "MergedWeightGroup"] = {}
+_PTR2GROUP: dict[int, "MergedWeightGroup"] = {}
 
 
 class WeightPlaceholder:
@@ -46,6 +48,7 @@ class WeightPlaceholder:
     corresponding layer's bwd_pre re-materializes the weight, and _unpack
     retrieves the fresh bf16 via group.target_module.weight.data.
     """
+
     __slots__ = ("group_ref", "shape", "stride")
 
     def __init__(self, group: "MergedWeightGroup", shape, stride):
@@ -56,6 +59,8 @@ class WeightPlaceholder:
 
 def _lookup_weight_group(data_ptr: int) -> Optional["MergedWeightGroup"]:
     return _PTR2GROUP.get(int(data_ptr))
+
+
 # Prefer stream/event-based dependency by default to maximize overlap.
 # Set MEMRIFT_DEEP_ASYNC=0 to fall back to host-side synchronize behavior.
 _DEEP_ASYNC = os.environ.get("MEMRIFT_DEEP_ASYNC", "1") == "1"
@@ -93,10 +98,10 @@ def _c_contiguous_strides(shape):
 class CompressedParam(nn.Parameter):
     """
     A Parameter subclass that holds compressed weight data.
-    
+
     The actual bf16/fp32 data is materialized on-demand during forward/backward,
     then released after use to save GPU memory.
-    
+
     Key attributes for param binding:
         target_module: The nn.Module whose weight this cp represents
         target_attr: The attribute name ('weight' or 'bias')
@@ -104,7 +109,7 @@ class CompressedParam(nn.Parameter):
         megatron_target: Megatron target (e.g., 'self_attention.linear_qkv')
         merge_key: For merged weights, the component key (e.g., 'q', 'k', 'v')
     """
-    
+
     def __new__(cls, orig_shape, sm_cpu, exp_mv, dtype, device):
         # Create a dummy empty tensor on the target CUDA device
         dummy = torch.empty(0, dtype=dtype, device=device)
@@ -113,7 +118,7 @@ class CompressedParam(nn.Parameter):
     def __init__(self, orig_shape, sm_cpu, exp_mv, dtype, device):
         super().__init__()
         self.orig_shape = tuple(orig_shape)
-        self._sm_gpu = sm_cpu.to(device)   # sign matrix lives on GPU permanently
+        self._sm_gpu = sm_cpu.to(device)  # sign matrix lives on GPU permanently
         self.exp_mv = exp_mv
         self._dtype = dtype
         self._device = device  # target CUDA device
@@ -121,23 +126,23 @@ class CompressedParam(nn.Parameter):
         self._ready_event = threading.Event()
         self._CtoD_evt = None
         self._exp_host = None
-        
+
         # Param binding (set by loader)
-        self.target_module: Optional[nn.Module] = None
+        self.target_module: nn.Module | None = None
         self.target_attr: str = "weight"
         self.hf_name: str = ""
         self.megatron_target: str = ""
-        self.merge_key: Optional[str] = None  # 'q'/'k'/'v' or 'gate'/'up'
+        self.merge_key: str | None = None  # 'q'/'k'/'v' or 'gate'/'up'
         self.layer_idx: int = -1
-        
+
         # Async prefetch
         self._prefetch_future = None
-    
+
     def materialize(self, sync: bool = True):
         """Decompress and materialize the full tensor."""
         if self._bf16 is not None:
             return self._bf16
-        
+
         # Consume async prefetch if present (demo-style: wait for async, never decompress on main thread).
         # When prefetch was submitted, we always wait for it so decompress stays in thread pool and GPU
         # can stay busy with merge on h2d_stream while main thread blocks in result().
@@ -146,7 +151,9 @@ class CompressedParam(nn.Parameter):
             self._prefetch_future = None
             try:
                 if not pref.done():
-                    _trace(f"materialize: prefetch not ready (layer={self.layer_idx}), wait for async (demo-style)")
+                    _trace(
+                        f"materialize: prefetch not ready (layer={self.layer_idx}), wait for async (demo-style)"
+                    )
                 pref_out = pref.result()
                 if isinstance(pref_out, tuple) and len(pref_out) == 3:
                     # (bf16, evt, cpu_exp): thread exited without GPU sync.
@@ -171,10 +178,11 @@ class CompressedParam(nn.Parameter):
             except Exception as e:
                 _trace(f"materialize: prefetch failed (layer={self.layer_idx}): {type(e).__name__}")
                 # fall through to sync path
-        
+
         # Import CUDA extension
         try:
-            from flagscale.compress.float_split_stride_pin import float_split_stride_pin as fs_sp
+            from flagscale.compress.memrift import ops as fs_sp
+
             if not fs_sp.is_available():
                 raise RuntimeError(
                     "CUDA extension float_split_stride_pin not available. "
@@ -185,9 +193,9 @@ class CompressedParam(nn.Parameter):
                 f"CUDA extension not importable: {e}. "
                 "MemRift requires the CUDA extension for weight decompression."
             )
-        
+
         numel = int(np.prod(self.orig_shape))
-        
+
         # Decompress exponent to pinned memory
         self._exp_host = torch.empty(numel, dtype=torch.uint8, pin_memory=True)
         dctx = _get_dctx()
@@ -195,31 +203,35 @@ class CompressedParam(nn.Parameter):
             view = memoryview(self._exp_host.numpy())
             nread = reader.readinto(view)
             assert nread == numel, f"decompress size mismatch: {nread} vs {numel}"
-        
+
         # Merge on GPU: sm is already resident on GPU
         strides = _c_contiguous_strides(self.orig_shape)
         stream = torch.cuda.current_stream()
         with torch.cuda.stream(stream):
             self._bf16 = fs_sp.merge(
-                self._exp_host, self._sm_gpu,
-                list(self.orig_shape), list(strides), 0,
-                self._dtype, stream.cuda_stream
+                self._exp_host,
+                self._sm_gpu,
+                list(self.orig_shape),
+                list(strides),
+                0,
+                self._dtype,
+                stream.cuda_stream,
             )
         ev = stream.record_event()
         self._CtoD_evt = ev
         self._ready_event.set()
-        
+
         if sync and not _DEEP_ASYNC:
             ev.synchronize()
-        
+
         return self._bf16
-    
+
     def wait_ready(self):
         """Wait for materialization to complete."""
         self._ready_event.wait()
         if self._CtoD_evt and not _DEEP_ASYNC:
             self._CtoD_evt.synchronize()
-    
+
     def release(self):
         """Release the materialized tensor to free GPU memory."""
         # Drain a dangling prefetch future so its pinned/GPU buffers are not orphaned.
@@ -242,7 +254,8 @@ class CompressedParam(nn.Parameter):
                     else:
                         bf16 = res
                     if bf16 is not None:
-                        from flagscale.compress.float_split_stride_pin import float_split_stride_pin as fs_sp
+                        from flagscale.compress.memrift import ops as fs_sp
+
                         if fs_sp.is_available():
                             fs_sp.release_cuda(bf16)
             except Exception:
@@ -252,7 +265,8 @@ class CompressedParam(nn.Parameter):
             return
 
         try:
-            from flagscale.compress.float_split_stride_pin import float_split_stride_pin as fs_sp
+            from flagscale.compress.memrift import ops as fs_sp
+
             if fs_sp.is_available():
                 fs_sp.release_cuda(self._bf16)
         except:
@@ -265,7 +279,7 @@ class CompressedParam(nn.Parameter):
         if self._exp_host is not None:
             del self._exp_host
             self._exp_host = None
-    
+
     def release_compressed(self):
         """Release compressed data (when no longer needed)."""
         self.exp_mv = None
@@ -276,23 +290,24 @@ class CompressedParam(nn.Parameter):
 class MergedWeightGroup:
     """
     Group of CompressedParams that need to be merged into one Megatron weight.
-    
+
     For TP=1:
     - qkv: grouped Megatron order, e.g. q_head(s), k, v per query group
     - fc1: concat(gate, up) along dim 0
     """
+
     megatron_target: str  # e.g., 'self_attention.linear_qkv'
     layer_idx: int
-    components: Dict[str, CompressedParam] = field(default_factory=dict)
-    target_module: Optional[nn.Module] = None
+    components: dict[str, CompressedParam] = field(default_factory=dict)
+    target_module: nn.Module | None = None
     target_attr: str = "weight"
-    target_shape: Optional[Tuple[int, ...]] = None
-    num_attention_heads: Optional[int] = None
-    num_query_groups: Optional[int] = None
-    hidden_size: Optional[int] = None
-    kv_channels: Optional[int] = None
+    target_shape: tuple[int, ...] | None = None
+    num_attention_heads: int | None = None
+    num_query_groups: int | None = None
+    hidden_size: int | None = None
+    kv_channels: int | None = None
     group_query_attention: bool = False
-    
+
     def is_complete(self) -> bool:
         """Check if all components are present."""
         if "linear_qkv" in self.megatron_target:
@@ -300,8 +315,8 @@ class MergedWeightGroup:
         elif "linear_fc1" in self.megatron_target:
             return all(k in self.components for k in ["gate", "up"])
         return True
-    
-    def get_merged_shape(self) -> Tuple[int, ...]:
+
+    def get_merged_shape(self) -> tuple[int, ...]:
         """Get the shape of the merged weight (TP=1)."""
         if "linear_qkv" in self.megatron_target:
             # qkv: concat along dim 0
@@ -316,11 +331,11 @@ class MergedWeightGroup:
             return (gate_shape[0] + up_shape[0], gate_shape[1])
         else:
             # Single weight
-            cp = list(self.components.values())[0]
+            cp = next(iter(self.components.values()))
         return cp.orig_shape
 
 
-def get_group_by_tensor_ptr(ptr: int) -> Optional[MergedWeightGroup]:
+def get_group_by_tensor_ptr(ptr: int) -> MergedWeightGroup | None:
     """Lookup merged weight group by currently materialized tensor ptr."""
     return _PTR2GROUP.get(int(ptr))
 
@@ -329,8 +344,8 @@ def _expand_qkv_to_target_rows(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    target_rows: Optional[int],
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    target_rows: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expand K/V rows when the Megatron target is dense QKV but HF stores GQA K/V."""
     if target_rows is None:
         return q, k, v
@@ -349,8 +364,8 @@ def _expand_qkv_to_target_rows(
 
     expect_k_rows = kv_rows_total // 2
     expect_v_rows = kv_rows_total // 2
-    rk_ok = (expect_k_rows % int(k.shape[0]) == 0)
-    rv_ok = (expect_v_rows % int(v.shape[0]) == 0)
+    rk_ok = expect_k_rows % int(k.shape[0]) == 0
+    rv_ok = expect_v_rows % int(v.shape[0]) == 0
     if not (rk_ok and rv_ok):
         raise RuntimeError(
             f"QKV row mismatch cannot be adapted: target_rows={target_rows}, "
@@ -482,14 +497,14 @@ def _materialize_group_tensor(group: MergedWeightGroup, sync: bool = True) -> to
 
     cp = group.components.get("single")
     if cp is None:
-        cp = list(group.components.values())[0]
+        cp = next(iter(group.components.values()))
     weight = cp.materialize(sync=sync)
     if sync and not _DEEP_ASYNC:
         cp.wait_ready()
     return weight
 
 
-def ensure_group_param_materialized(group: MergedWeightGroup) -> Optional[torch.Tensor]:
+def ensure_group_param_materialized(group: MergedWeightGroup) -> torch.Tensor | None:
     """Ensure target param data for group is present and return it."""
     if group.target_module is None:
         return None
@@ -511,7 +526,7 @@ def ensure_group_param_materialized(group: MergedWeightGroup) -> Optional[torch.
 _BWD_REMATERIALIZE_COUNT = [0]
 
 # layer_idx -> list[MergedWeightGroup] currently materialized during backward.
-_BWD_MATERIALIZED: Dict[int, List["MergedWeightGroup"]] = {}
+_BWD_MATERIALIZED: dict[int, list["MergedWeightGroup"]] = {}
 
 
 def _read_bwd_release_lag() -> int:
@@ -610,7 +625,7 @@ class MegatronDynamicLoader:
         loader.install_hooks()
         loader.prefetch_initial_layers()  # For TE compatibility
     """
-    
+
     # HF to Megatron name mapping
     HF_TO_MEGATRON = {
         "q_proj": ("self_attention.linear_qkv", "q"),
@@ -633,7 +648,7 @@ class MegatronDynamicLoader:
     # HF global (non-layer) param name → candidate Megatron paths (model-relative).
     # Tried in order; first match wins.  Handles both wrapped (language_model.*) and
     # bare Megatron GPT model structures.
-    NON_LAYER_HF_TO_MEGATRON_HINTS: Dict[str, List[str]] = {
+    NON_LAYER_HF_TO_MEGATRON_HINTS: dict[str, list[str]] = {
         "model.embed_tokens.weight": [
             "embedding.word_embeddings.weight",
             "language_model.embedding.word_embeddings.weight",
@@ -651,17 +666,17 @@ class MegatronDynamicLoader:
     # Per-layer HF norm suffix → candidate Megatron paths (layer-relative).
     # TE (Transformer Engine) fuses layer norms into the adjacent linear module;
     # the non-TE fallback paths are also listed.
-    LAYER_NORM_SUFFIX_TO_MEGATRON: Dict[str, List[str]] = {
+    LAYER_NORM_SUFFIX_TO_MEGATRON: dict[str, list[str]] = {
         "input_layernorm.weight": [
-            "self_attention.linear_qkv.layer_norm_weight",   # TE fused
-            "input_layernorm.weight",                         # non-TE
+            "self_attention.linear_qkv.layer_norm_weight",  # TE fused
+            "input_layernorm.weight",  # non-TE
         ],
         "post_attention_layernorm.weight": [
-            "mlp.linear_fc1.layer_norm_weight",               # TE fused
-            "post_attention_layernorm.weight",                 # non-TE
+            "mlp.linear_fc1.layer_norm_weight",  # TE fused
+            "post_attention_layernorm.weight",  # non-TE
         ],
     }
-    
+
     def __init__(
         self,
         model: nn.Module,
@@ -669,11 +684,11 @@ class MegatronDynamicLoader:
         device: torch.device,
         prefetch_layers: int = 1,
         print_debug: bool = False,
-        allowed_targets: Optional[Set[str]] = None,
-        num_attention_heads: Optional[int] = None,
-        num_query_groups: Optional[int] = None,
-        hidden_size: Optional[int] = None,
-        kv_channels: Optional[int] = None,
+        allowed_targets: set[str] | None = None,
+        num_attention_heads: int | None = None,
+        num_query_groups: int | None = None,
+        hidden_size: int | None = None,
+        kv_channels: int | None = None,
         group_query_attention: bool = False,
     ):
         """
@@ -719,22 +734,28 @@ class MegatronDynamicLoader:
 
         # Data structures
         self.num_layers = 0
-        self.layer_names: List[str] = []
+        self.layer_names: list[str] = []
 
         # layer_idx -> megatron_target -> MergedWeightGroup
-        self.merged_groups: Dict[int, Dict[str, MergedWeightGroup]] = defaultdict(dict)
+        self.merged_groups: dict[int, dict[str, MergedWeightGroup]] = defaultdict(dict)
 
         # layer_name -> list of MergedWeightGroup (for hooks)
-        self.layer2groups: Dict[str, List[MergedWeightGroup]] = defaultdict(list)
+        self.layer2groups: dict[str, list[MergedWeightGroup]] = defaultdict(list)
 
         # All CompressedParams (for memory tracking)
-        self.all_cps: List[CompressedParam] = []
+        self.all_cps: list[CompressedParam] = []
 
         # Non-layer params (embed, lm_head, etc.)
-        self.non_layer_cps: List[CompressedParam] = []
+        self.non_layer_cps: list[CompressedParam] = []
 
         # Track original weights that were released
-        self.released_params: Set[int] = set()
+        self.released_params: set[int] = set()
+
+        # Parameter identities whose values are supplied by comp_dir. Streamed
+        # layer weights are registered during build_param_mapping(); permanent
+        # embedding/norm/output weights are registered while materializing them.
+        self.compressed_source_param_ids: set[int] = set()
+        self.materialized_non_layer_names: set[str] = set()
 
         # Async compressor reference
         self.async_compressor = None
@@ -744,7 +765,7 @@ class MegatronDynamicLoader:
         self._bwd_counter = 0
         self._bwd_empty_step = int(_env_float("MEMRIFT_BWD_EMPTY_STEP", 5))
 
-    def _count_pending_prefetch(self, groups: List[MergedWeightGroup]) -> int:
+    def _count_pending_prefetch(self, groups: list[MergedWeightGroup]) -> int:
         pending = 0
         for group in groups:
             for cp in group.components.values():
@@ -752,8 +773,8 @@ class MegatronDynamicLoader:
                 if fut_obj is not None and not fut_obj.done():
                     pending += 1
         return pending
-    
-    def _get_layer_idx(self, hf_name: str) -> Optional[int]:
+
+    def _get_layer_idx(self, hf_name: str) -> int | None:
         """Extract layer index from HF parameter name."""
         parts = hf_name.split(".")
         for i, part in enumerate(parts):
@@ -763,19 +784,21 @@ class MegatronDynamicLoader:
                 except ValueError:
                     pass
         return None
-    
-    def _map_hf_to_megatron(self, hf_name: str) -> Tuple[Optional[str], Optional[str]]:
+
+    def _map_hf_to_megatron(self, hf_name: str) -> tuple[str | None, str | None]:
         """
         Map HF parameter name to Megatron target and merge key.
-        
+
         Returns:
             (megatron_target, merge_key) or (None, None) if not mapped
         """
+        if not hf_name.endswith(".weight"):
+            return None, None
         for hf_suffix, (mg_target, merge_key) in self.HF_TO_MEGATRON.items():
             if f".{hf_suffix}." in hf_name or hf_name.endswith(f".{hf_suffix}.weight"):
                 return mg_target, merge_key
         return None, None
-    
+
     def load_weights(self):
         """
         Load compressed weights from disk and organize into MergedWeightGroups.
@@ -786,6 +809,39 @@ class MegatronDynamicLoader:
         """
         if self.print_debug:
             print(f"[MemRift] Loading weights from {self.comp_dir}")
+
+        if not self.index:
+            raise ValueError(f"MemRift index is empty: {self.comp_dir}/index.json")
+
+        names = [entry.get("name") for entry in self.index]
+        duplicate_names = sorted(name for name, count in Counter(names).items() if count > 1)
+        if duplicate_names:
+            raise ValueError(
+                "MemRift index contains duplicate parameter names: "
+                + ", ".join(duplicate_names[:10])
+            )
+
+        unsupported = [
+            entry.get("name", "<unnamed>")
+            for entry in self.index
+            if entry.get("scheme") != "split_zstd"
+        ]
+        if unsupported:
+            raise ValueError(
+                "MemRift uses the compressed directory as the sole frozen-weight source; "
+                "all entries must use split_zstd. Unsupported entries: "
+                + ", ".join(unsupported[:10])
+            )
+        unsupported_dtypes = [
+            entry.get("name", "<unnamed>")
+            for entry in self.index
+            if entry.get("dtype") not in {"bfloat16", "float32"}
+        ]
+        if unsupported_dtypes:
+            raise ValueError(
+                "MemRift split_zstd entries must use bfloat16 or float32. Unsupported entries: "
+                + ", ".join(unsupported_dtypes[:10])
+            )
 
         # First pass: count layers
         for entry in self.index:
@@ -799,9 +855,6 @@ class MegatronDynamicLoader:
             print(f"[MemRift] HF mode: {self.num_layers} layers")
 
         for entry in self.index:
-            if entry["scheme"] != "split_zstd":
-                continue
-
             hf_name = entry["name"]
             layer_idx = self._get_layer_idx(hf_name)
             megatron_target, merge_key = self._map_hf_to_megatron(hf_name)
@@ -829,8 +882,10 @@ class MegatronDynamicLoader:
                 group = self.merged_groups[layer_idx][megatron_target]
                 group.components[merge_key if merge_key else "single"] = cp
                 if self.print_debug:
-                    print(f"[MemRift] HF {hf_name} → layer {layer_idx} / "
-                          f"{megatron_target} / {merge_key or 'single'}")
+                    print(
+                        f"[MemRift] HF {hf_name} → layer {layer_idx} / "
+                        f"{megatron_target} / {merge_key or 'single'}"
+                    )
             else:
                 self.non_layer_cps.append(cp)
 
@@ -840,11 +895,13 @@ class MegatronDynamicLoader:
                 if not group.is_complete():
                     missing = (
                         [k for k in ["q", "k", "v"] if k not in group.components]
-                        if "linear_qkv" in target else
-                        [k for k in ["gate", "up"] if k not in group.components]
+                        if "linear_qkv" in target
+                        else [k for k in ["gate", "up"] if k not in group.components]
                     )
-                    print(f"[MemRift] Warning: Incomplete group layer {layer_idx} "
-                          f"/ {target}, missing: {missing}")
+                    raise ValueError(
+                        f"Incomplete MemRift group at layer {layer_idx} / {target}; "
+                        f"missing compressed components: {missing}"
+                    )
 
         if self.print_debug:
             print(f"[MemRift] Loaded {len(self.all_cps)} compressed params")
@@ -859,7 +916,7 @@ class MegatronDynamicLoader:
         sm_gpu = torch.tensor(sm_bytes, dtype=torch.uint8, device=self.device)
         dtype = torch.bfloat16 if entry["dtype"] == "bfloat16" else torch.float32
         return CompressedParam(entry["shape"], sm_gpu, exp_bytes, dtype, self.device)
-    
+
     def build_param_mapping(self):
         """
         Build mapping from MergedWeightGroup to actual model parameters.
@@ -884,7 +941,9 @@ class MegatronDynamicLoader:
         if decoder_layers is None:
             if hasattr(self.model, "decoder") and hasattr(self.model.decoder, "layers"):
                 decoder_layers = self.model.decoder.layers
-            elif hasattr(self.model, "language_model") and hasattr(self.model.language_model, "decoder"):
+            elif hasattr(self.model, "language_model") and hasattr(
+                self.model.language_model, "decoder"
+            ):
                 decoder_layers = self.model.language_model.decoder.layers
             elif hasattr(self.model, "module"):
                 unwrapped = self.model.module
@@ -892,23 +951,25 @@ class MegatronDynamicLoader:
                 return self.build_param_mapping()
 
         if decoder_layers is None:
-            print("[MemRift] Warning: Could not find decoder layers, param binding may fail")
-            return
-        
+            raise RuntimeError("MemRift could not find decoder layers for compressed weights")
+
         # Map each group to its target module
         for layer_idx, groups in self.merged_groups.items():
             if layer_idx >= len(decoder_layers):
-                print(f"[MemRift] Warning: layer_idx {layer_idx} >= num_layers {len(decoder_layers)}")
-                continue
-            
+                raise ValueError(
+                    f"Compressed layer index {layer_idx} exceeds model layer count "
+                    f"{len(decoder_layers)}"
+                )
+
             layer = decoder_layers[layer_idx]
             layer_name = self.layer_names[layer_idx]
-            
+
             for target, group in groups.items():
                 if self.allowed_targets is not None and target not in self.allowed_targets:
-                    if self.print_debug:
-                        print(f"[MemRift] Skip target by filter: layer {layer_idx} / {target}")
-                    continue
+                    raise ValueError(
+                        "A streamed-weight target filter is incompatible with using the "
+                        f"compressed directory as the sole source: layer {layer_idx} / {target}"
+                    )
                 # Navigate to target module
                 target_module = layer
                 parts = target.split(".")
@@ -918,58 +979,78 @@ class MegatronDynamicLoader:
                     else:
                         target_module = None
                         break
-                
+
                 if target_module is not None:
                     final_attr = parts[-1]
                     if hasattr(target_module, final_attr):
                         linear_module = getattr(target_module, final_attr)
                         # Resolve PEFT wrappers to an inner module that owns `.weight`.
                         bind_module = linear_module
-                        if not (hasattr(bind_module, "weight") and getattr(bind_module, "weight") is not None):
+                        if not (hasattr(bind_module, "weight") and bind_module.weight is not None):
                             for unwrap_attr in ("to_wrap", "base_layer", "module"):
                                 inner = getattr(bind_module, unwrap_attr, None)
                                 if isinstance(inner, nn.Module) and hasattr(inner, "weight"):
-                                    if getattr(inner, "weight") is not None:
+                                    if inner.weight is not None:
                                         bind_module = inner
                                         break
-                        if not (hasattr(bind_module, "weight") and getattr(bind_module, "weight") is not None):
-                            if self.print_debug:
-                                print(
-                                    f"[MemRift] Warning: skip target without weight: "
-                                    f"layer {layer_idx} / {target} ({type(linear_module).__name__})"
-                                )
-                            continue
+                        if not (hasattr(bind_module, "weight") and bind_module.weight is not None):
+                            raise RuntimeError(
+                                f"MemRift target has no weight: layer {layer_idx} / {target} "
+                                f"({type(linear_module).__name__})"
+                            )
                         group.target_module = bind_module
                         group.target_attr = "weight"
-                        if hasattr(bind_module, "weight") and getattr(bind_module, "weight") is not None:
-                            try:
-                                group.target_shape = tuple(bind_module.weight.shape)
-                            except Exception:
-                                group.target_shape = None
-                        
+                        param = bind_module.weight
+                        if param.requires_grad:
+                            raise ValueError(
+                                "MemRift weight streaming requires a frozen base parameter, "
+                                f"but layer {layer_idx} / {target} requires gradients"
+                            )
+                        group.target_shape = tuple(param.shape)
+                        if "linear_qkv" not in target:
+                            compressed_shape = tuple(group.get_merged_shape())
+                            if compressed_shape != group.target_shape:
+                                raise ValueError(
+                                    f"Compressed weight shape mismatch at layer {layer_idx} / "
+                                    f"{target}: compressed={compressed_shape}, "
+                                    f"model={group.target_shape}"
+                                )
+                        self.compressed_source_param_ids.add(id(param))
+
                         # Also set on component cps for easier access
                         for cp in group.components.values():
                             cp.target_module = bind_module
                             cp.target_attr = "weight"
-                        
+
                         if self.print_debug:
-                            print(f"[MemRift] Mapped layer {layer_idx} / {target} -> {type(linear_module).__name__}")
+                            print(
+                                f"[MemRift] Mapped layer {layer_idx} / {target} -> {type(linear_module).__name__}"
+                            )
                     else:
-                        print(f"[MemRift] Warning: {final_attr} not found in {type(target_module).__name__}")
+                        raise RuntimeError(
+                            f"MemRift target {final_attr!r} was not found in "
+                            f"{type(target_module).__name__} at layer {layer_idx}"
+                        )
                 else:
-                    print(f"[MemRift] Warning: Could not navigate to {target} in layer {layer_idx}")
-                
-                # Add to layer2groups
+                    raise RuntimeError(
+                        f"MemRift could not navigate to {target!r} in layer {layer_idx}"
+                    )
+
                 self.layer2groups[layer_name].append(group)
-        
+
+        total_mapped = sum(len(groups) for groups in self.layer2groups.values())
+        total_compressed = sum(len(groups) for groups in self.merged_groups.values())
+        if total_mapped != total_compressed:
+            raise RuntimeError(
+                f"MemRift mapped {total_mapped}/{total_compressed} streamed weight groups"
+            )
         if self.print_debug:
-            total_mapped = sum(1 for g in self.layer2groups.values() for _ in g)
             print(f"[MemRift] Mapped {total_mapped} weight groups")
-    
+
     def release_original_weights(self):
         """
         Release original weight tensors to free GPU memory.
-        
+
         Replaces each mapped parameter's .data with torch.empty(0, ...) so the
         allocator can reclaim memory. Must be called after build_param_mapping().
         After this, TE would see (0,) shape on first forward, so call
@@ -978,7 +1059,7 @@ class MegatronDynamicLoader:
         if self.print_debug:
             mem_before = torch.cuda.memory_allocated(self.device)
             print(f"[MemRift] Memory before release: {mem_before / 1024**2:.1f} MB")
-        
+
         released_count = 0
         for layer_name, groups in self.layer2groups.items():
             for group in groups:
@@ -993,7 +1074,7 @@ class MegatronDynamicLoader:
                                 param.data = empty
                         self.released_params.add(id(param))
                         released_count += 1
-        
+
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
 
@@ -1008,24 +1089,24 @@ class MegatronDynamicLoader:
             print(f"[MemRift] Released {released_count} original weights")
             print(f"[MemRift] Memory after release: {mem_after / 1024**2:.1f} MB")
             print(f"[MemRift] Memory saved: {(mem_before - mem_after) / 1024**2:.1f} MB")
-    
+
     def _materialize_group(self, group: MergedWeightGroup, sync: bool = True):
         """
         Materialize all components of a group and assemble merged weight.
-        
+
         For TP=1, merged weights are:
         - qkv: concat(q, k, v) along dim 0
         - fc1: concat(gate, up) along dim 0
         """
         return _materialize_group_tensor(group, sync=sync)
-    
+
     def _set_param(self, group: MergedWeightGroup, weight: torch.Tensor):
         """
         Write materialized weight back to the model parameter.
-        
+
         Forward/backward use the parameter's .data; replacing param.data ensures
         the next forward/backward on this layer uses the decompressed weight.
-        
+
         Avoids .to() when device/dtype already match to prevent an extra copy.
         """
         if group.target_module is None:
@@ -1055,8 +1136,10 @@ class MegatronDynamicLoader:
                 cur_stream.wait_event(cp._CtoD_evt)
         _PTR2GROUP[int(param.data_ptr())] = group
         if self.print_debug:
-            print(f"[MemRift] set_param: layer {group.layer_idx} / {group.megatron_target} shape={weight.shape}")
-    
+            print(
+                f"[MemRift] set_param: layer {group.layer_idx} / {group.megatron_target} shape={weight.shape}"
+            )
+
     def _clear_param(self, group: MergedWeightGroup):
         """Clear parameter data to free memory."""
         if group.target_module is not None:
@@ -1070,18 +1153,20 @@ class MegatronDynamicLoader:
                 if old_ptr >= 0:
                     _PTR2GROUP.pop(old_ptr, None)
                 if self.print_debug:
-                    print(f"[MemRift] clear_param: layer {group.layer_idx} / {group.megatron_target}")
-        
+                    print(
+                        f"[MemRift] clear_param: layer {group.layer_idx} / {group.megatron_target}"
+                    )
+
         # Also release component cps
         for cp in group.components.values():
             cp.release()
-    
+
     def _materialize_and_set_layer(self, layer_name: str):
         """Materialize all groups in a layer and set params."""
         for group in self.layer2groups.get(layer_name, []):
             weight = self._materialize_group(group, sync=True)
             self._set_param(group, weight)
-    
+
     def _release_layer(self, layer_name: str):
         """Release all groups in a layer."""
         for group in self.layer2groups.get(layer_name, []):
@@ -1101,6 +1186,33 @@ class MegatronDynamicLoader:
         if self.print_debug:
             print(f"[MemRift] bwd re-materialize count this iter: {n_remat}", flush=True)
 
+    def materialize_all_layers(self) -> None:
+        """Temporarily make every streamed parameter full-sized for checkpoint I/O."""
+        try:
+            for layer_name in self.layer_names:
+                self._materialize_and_set_layer(layer_name)
+            torch.cuda.synchronize(self.device)
+            for groups in self.merged_groups.values():
+                for group in groups.values():
+                    if group.target_module is None or group.target_shape is None:
+                        raise RuntimeError(
+                            f"Checkpoint materialization has an unbound group: "
+                            f"layer {group.layer_idx} / {group.megatron_target}"
+                        )
+                    param = getattr(group.target_module, group.target_attr, None)
+                    if param is None or tuple(param.shape) != tuple(group.target_shape):
+                        actual_shape = None if param is None else tuple(param.shape)
+                        raise RuntimeError(
+                            f"Checkpoint materialization shape mismatch at layer "
+                            f"{group.layer_idx} / {group.megatron_target}: "
+                            f"expected={group.target_shape}, actual={actual_shape}"
+                        )
+        except Exception:
+            # A failed checkpoint preparation must not leave an arbitrary subset of
+            # the model materialized.
+            self.release_all_layers()
+            raise
+
     # ── Non-layer weight helpers ─────────────────────────────────────────────
 
     def _navigate(self, root: nn.Module, path: str):
@@ -1112,7 +1224,45 @@ class MegatronDynamicLoader:
                 return None
         return obj
 
-    def _get_decoder_layers_for_norms(self) -> Optional[nn.ModuleList]:
+    @staticmethod
+    def _navigate_wrapped(root: nn.Module, path: str):
+        """Resolve a path through PEFT/module wrappers.
+
+        LoRA replaces a Transformer Engine linear module with ``LoRALinear`` and
+        stores the frozen base module under ``to_wrap``.  Other integrations use
+        ``base_layer`` or ``module`` for the same pattern.  Keep the direct path
+        first, then traverse those wrapper attributes only when a path component
+        is not present on the current object.
+        """
+        parts = tuple(part for part in path.split(".") if part)
+        queue: deque[tuple[Any, str, int]] = deque([(root, "", 0)])
+        visited: set[tuple[int, int]] = set()
+        unwrap_attrs = ("to_wrap", "base_layer", "module")
+
+        while queue:
+            obj, resolved_path, part_idx = queue.popleft()
+            state = (id(obj), part_idx)
+            if state in visited:
+                continue
+            visited.add(state)
+
+            if part_idx == len(parts):
+                return obj, resolved_path.lstrip(".")
+
+            part = parts[part_idx]
+            direct = getattr(obj, part, None)
+            if direct is not None:
+                queue.append((direct, f"{resolved_path}.{part}", part_idx + 1))
+
+            if isinstance(obj, nn.Module):
+                for unwrap_attr in unwrap_attrs:
+                    inner = getattr(obj, unwrap_attr, None)
+                    if isinstance(inner, nn.Module):
+                        queue.append((inner, f"{resolved_path}.{unwrap_attr}", part_idx))
+
+        return None, None
+
+    def _get_decoder_layers_for_norms(self) -> nn.ModuleList | None:
         """Return the decoder ModuleList (used for per-layer norm writes)."""
         if hasattr(self.model, "decoder") and hasattr(self.model.decoder, "layers"):
             return self.model.decoder.layers
@@ -1139,7 +1289,34 @@ class MegatronDynamicLoader:
         Returns: number of parameters successfully written.
         """
         written = 0
+        missing: list[str] = []
         decoder_layers = self._get_decoder_layers_for_norms()
+
+        def write_weight(cp: CompressedParam, target: torch.Tensor, target_path: str) -> None:
+            nonlocal written
+            if target.requires_grad:
+                raise ValueError(
+                    f"MemRift compressed base parameter {target_path!r} requires gradients"
+                )
+            weight = cp.materialize(sync=True)
+            if tuple(weight.shape) != tuple(target.shape):
+                raise ValueError(
+                    f"Compressed weight shape mismatch for {cp.hf_name!r} -> {target_path!r}: "
+                    f"compressed={tuple(weight.shape)}, model={tuple(target.shape)}"
+                )
+
+            # Permanent non-layer weights must not alias CompressedParam's pooled
+            # materialization buffer, which is returned to the CUDA pool below.
+            restored = weight.to(device=target.device, dtype=target.dtype)
+            if restored.data_ptr() == weight.data_ptr():
+                restored = restored.clone()
+            with torch.no_grad():
+                target.data = restored
+
+            self.compressed_source_param_ids.add(id(target))
+            self.materialized_non_layer_names.add(cp.hf_name)
+            cp.release()
+            written += 1
 
         for cp in self.non_layer_cps:
             hf_name = cp.hf_name
@@ -1151,11 +1328,7 @@ class MegatronDynamicLoader:
                 for hint_path in hints:
                     target = self._navigate(self.model, hint_path)
                     if target is not None and isinstance(target, torch.Tensor):
-                        weight = cp.materialize(sync=True)
-                        with torch.no_grad():
-                            target.data = weight.to(device=target.device, dtype=target.dtype)
-                        cp.release()
-                        written += 1
+                        write_weight(cp, target, hint_path)
                         written_this = True
                         _trace(f"non-layer: {hf_name} → {hint_path}")
                         break
@@ -1165,35 +1338,36 @@ class MegatronDynamicLoader:
                 layer_idx = cp.layer_idx
                 if 0 <= layer_idx < len(decoder_layers):
                     layer = decoder_layers[layer_idx]
+                    # Activation/weight placeholder support wraps each decoder
+                    # layer after initial source materialization. Checkpoint resume
+                    # must write norms into the original layer inside that wrapper.
+                    inner_layer = getattr(layer, "layer", None)
+                    if isinstance(inner_layer, nn.Module):
+                        layer = inner_layer
                     for norm_suffix, mg_paths in self.LAYER_NORM_SUFFIX_TO_MEGATRON.items():
                         if not hf_name.endswith(norm_suffix):
                             continue
                         for mg_path in mg_paths:
-                            parts = mg_path.rsplit(".", 1)
-                            attr = parts[-1]
-                            mod = self._navigate(layer, parts[0]) if len(parts) == 2 else layer
-                            if mod is None:
+                            target, resolved_path = self._navigate_wrapped(layer, mg_path)
+                            if not isinstance(target, torch.Tensor):
                                 continue
-                            target = getattr(mod, attr, None)
-                            if isinstance(target, torch.Tensor):
-                                weight = cp.materialize(sync=True)
-                                with torch.no_grad():
-                                    target.data = weight.to(
-                                        device=target.device, dtype=target.dtype
-                                    )
-                                cp.release()
-                                written += 1
-                                written_this = True
-                                _trace(
-                                    f"layer norm: {hf_name} → "
-                                    f"decoder.layers.{layer_idx}.{mg_path}"
-                                )
-                                break
+                            target_path = f"decoder.layers.{layer_idx}.{resolved_path}"
+                            write_weight(cp, target, target_path)
+                            written_this = True
+                            _trace(f"layer norm: {hf_name} → {target_path}")
+                            break
                         if written_this:
                             break
 
-            if not written_this and self.print_debug:
-                print(f"[MemRift] materialize_non_layer: no target found for {hf_name!r}")
+            if not written_this:
+                missing.append(hf_name)
+
+        if missing:
+            raise ValueError(
+                "The compressed directory is the sole frozen-weight source, but these "
+                "compressed parameters could not be mapped into the Megatron model: "
+                + ", ".join(missing[:20])
+            )
 
         if self.print_debug:
             print(
@@ -1202,27 +1376,52 @@ class MegatronDynamicLoader:
             )
         return written
 
+    def validate_compressed_source_coverage(self) -> None:
+        """Require every frozen model parameter to be supplied by ``comp_dir``."""
+        unsourced = [
+            name
+            for name, param in self.model.named_parameters()
+            if not param.requires_grad and id(param) not in self.compressed_source_param_ids
+        ]
+        if unsourced:
+            raise ValueError(
+                "The compressed directory is configured as the sole frozen-weight source, "
+                "but these frozen model parameters have no compressed mapping: "
+                + ", ".join(unsourced[:20])
+            )
+
+        expected_entries = len(self.all_cps)
+        consumed_entries = sum(
+            len(group.components)
+            for groups in self.merged_groups.values()
+            for group in groups.values()
+        ) + len(self.materialized_non_layer_names)
+        if consumed_entries != expected_entries:
+            raise RuntimeError(
+                f"MemRift consumed {consumed_entries}/{expected_entries} compressed entries"
+            )
+
     def prefetch_initial_layers(self):
         """
         Pre-materialize first K layers and write back to param.data (TE compatibility).
-        
+
         After release_original_weights(), all param.data are empty; TE would fail
         on first forward due to shape checks. This fills param.data for the first
         prefetch_layers+1 layers so the first forward sees valid shapes.
         """
-        # Only pre-fill layer 0: TE needs non-empty weight shapes before the first
-        # forward, but materializing prefetch_layers+1 layers at once wastes GPU memory.
-        k = 1
+        # Keep the first layer materialized for TE shape checks and honor the
+        # configured look-ahead for the remaining initial window.
+        k = min(len(self.layer_names), max(1, int(self.prefetch_layers) + 1))
         if self.print_debug:
             print(f"[MemRift] Pre-materializing first {k} layer(s) (param.data write-back for TE)")
-        
+
         for i in range(k):
             if i < len(self.layer_names):
                 layer_name = self.layer_names[i]
                 self._materialize_and_set_layer(layer_name)
-        
+
         torch.cuda.synchronize(self.device)
-        
+
         # Verify first K layers have non-empty params
         ok = 0
         for i in range(k):
@@ -1236,62 +1435,64 @@ class MegatronDynamicLoader:
         if self.print_debug:
             mem = torch.cuda.memory_allocated(self.device)
             print(f"[MemRift] Prefetch done: {ok} params filled, memory {mem / 1024**2:.1f} MB")
-    
+
     def install_hooks(self, async_compressor=None):
         """
         Install forward/backward hooks for dynamic weight loading.
-        
+
         Hooks:
         - forward_pre: materialize current layer (consuming prefetch future if any),
                        write to param via _set_param; then prefetch next layer (store future on cp).
         - forward_post: release current layer (except last)
         - backward_pre: materialize current layer, prefetch prev
         - backward_post: release current layer
-        
+
         Async prefetch: materialize_async() future is stored on cp._prefetch_future.
         When the next layer runs, cp.materialize() consumes the future and returns
         the tensor; _materialize_group merges and _set_param writes to model param,
         so the prefetched result does land on the real parameter.
-        
+
         Args:
             async_compressor: Optional AsyncCompressor for async prefetch
         """
         self.async_compressor = async_compressor
-        
+
         # Find layer modules
         name2layer = {}
         for name, module in self.model.named_modules():
             name2layer[name] = module
-        
+
         # Also try to find by decoder.layers pattern
         decoder_layers = None
         if hasattr(self.model, "decoder") and hasattr(self.model.decoder, "layers"):
             decoder_layers = self.model.decoder.layers
-        elif hasattr(self.model, "language_model") and hasattr(self.model.language_model, "decoder"):
+        elif hasattr(self.model, "language_model") and hasattr(
+            self.model.language_model, "decoder"
+        ):
             decoder_layers = self.model.language_model.decoder.layers
-        
+
         if decoder_layers is not None:
             for i, layer in enumerate(decoder_layers):
                 name2layer[f"decoder.layers.{i}"] = layer
-        
+
         if self.print_debug:
             found = [n for n in self.layer_names if n in name2layer]
             print(f"[MemRift] Found {len(found)}/{len(self.layer_names)} layer modules for hooks")
             print(f"[MemRift] Hook materialize sync={self._hook_materialize_sync}")
-        
+
         # Forward hooks
         for i in range(len(self.layer_names)):
             cur = self.layer_names[i]
-            span = 1  # prefetch only 1 layer ahead to bound peak memory
+            span = max(0, int(self.prefetch_layers))
             nxt_names = self.layer_names[i + 1 : min(len(self.layer_names), i + 1 + span)]
-            
+
             if cur not in name2layer:
                 continue
-            
+
             layer_module = name2layer[cur]
             cur_groups = self.layer2groups.get(cur, [])
             nxt_groups_list = [self.layer2groups.get(nm, []) for nm in nxt_names]
-            
+
             # Capture variables
             def make_fwd_pre(cur_groups, nxt_groups_list, cur_name, async_comp):
                 def _hook(mod, inp):
@@ -1319,9 +1520,7 @@ class MegatronDynamicLoader:
                     #    valid (from prefetch_initial_layers) it returns it directly.
                     for group in cur_groups:
                         tg = time.perf_counter()
-                        weight = self._materialize_group(
-                            group, sync=self._hook_materialize_sync
-                        )
+                        weight = self._materialize_group(group, sync=self._hook_materialize_sync)
                         self._set_param(group, weight)
                         group_ms = (time.perf_counter() - tg) * 1000.0
                         if group_ms > self._hook_warn_ms:
@@ -1334,35 +1533,35 @@ class MegatronDynamicLoader:
                     if hook_ms > self._hook_warn_ms:
                         _trace(f"WARN fwd_pre: slow hook {hook_ms:.1f} ms (layer={cur_name})")
                     _trace(f"fwd_pre: done layer={cur_name}")
+
                 return _hook
-            
+
             def make_fwd_post(cur_groups):
                 def _hook(mod, inp, out):
                     # Always release; backward_pre re-materializes on demand
                     for group in cur_groups:
                         self._clear_param(group)
+
                 return _hook
 
             layer_module.register_forward_pre_hook(
                 make_fwd_pre(cur_groups, nxt_groups_list, cur, async_compressor)
             )
-            layer_module.register_forward_hook(
-                make_fwd_post(cur_groups)
-            )
-        
+            layer_module.register_forward_hook(make_fwd_post(cur_groups))
+
         # Backward hooks (reverse order)
         for i in range(len(self.layer_names) - 1, -1, -1):
             cur = self.layer_names[i]
-            span = 1  # prefetch only 1 layer behind to bound peak memory
+            span = max(0, int(self.prefetch_layers))
             prv_names = self.layer_names[max(0, i - span) : i][::-1]
-            
+
             if cur not in name2layer:
                 continue
-            
+
             layer_module = name2layer[cur]
             cur_groups = self.layer2groups.get(cur, [])
             prv_groups_list = [self.layer2groups.get(nm, []) for nm in prv_names]
-            
+
             def make_bwd_pre(cur_groups, prv_groups_list, cur_name, async_comp):
                 def _hook(mod, grad_out):
                     if os.environ.get("MEMRIFT_HOOK_ORDER", "0") == "1":
@@ -1389,8 +1588,9 @@ class MegatronDynamicLoader:
                     #    backward consumes them (see unpack_weight_for_backward).
 
                     _trace(f"bwd_pre: done layer={cur_name}")
+
                 return _hook
-            
+
             def make_bwd_post(cur_name=cur):
                 def _hook(mod, grad_in, grad_out):
                     if os.environ.get("MEMRIFT_HOOK_ORDER", "0") == "1":
@@ -1399,14 +1599,13 @@ class MegatronDynamicLoader:
                     self._bwd_counter += 1
                     if self._bwd_counter % self._bwd_empty_step == 0:
                         torch.cuda.empty_cache()
+
                 return _hook
-            
+
             layer_module.register_full_backward_pre_hook(
                 make_bwd_pre(cur_groups, prv_groups_list, cur, async_compressor)
             )
-            layer_module.register_full_backward_hook(
-                make_bwd_post()
-            )
+            layer_module.register_full_backward_hook(make_bwd_post())
 
             # Per-linear hooks bound to a single group: ensures the materialized
             # weight is released as soon as THAT linear's backward truly finishes,
@@ -1432,7 +1631,10 @@ class MegatronDynamicLoader:
                                 empty = False
                         except Exception:
                             pass
-                        print(f"[HOOK_ORDER] lin_bwd_pre layer={cur_name} mod={type(mod).__name__} empty={empty}", flush=True)
+                        print(
+                            f"[HOOK_ORDER] lin_bwd_pre layer={cur_name} mod={type(mod).__name__} empty={empty}",
+                            flush=True,
+                        )
                     try:
                         w = getattr(mod, "weight", None)
                         if w is not None and w.data.numel() > 0:
@@ -1440,18 +1642,21 @@ class MegatronDynamicLoader:
                     except Exception:
                         pass
                     for group in cur_groups:
-                        weight = self._materialize_group(
-                            group, sync=self._hook_materialize_sync
-                        )
+                        weight = self._materialize_group(group, sync=self._hook_materialize_sync)
                         self._set_param(group, weight)
+
                 return _hook
 
             def make_linear_bwd_post_all(cur_groups, cur_name=cur):
                 def _hook(mod, grad_in, grad_out):
                     if os.environ.get("MEMRIFT_HOOK_ORDER", "0") == "1":
-                        print(f"[HOOK_ORDER] lin_bwd_post layer={cur_name} mod={type(mod).__name__}", flush=True)
+                        print(
+                            f"[HOOK_ORDER] lin_bwd_post layer={cur_name} mod={type(mod).__name__}",
+                            flush=True,
+                        )
                     for group in cur_groups:
                         self._clear_param(group)
+
                 return _hook
 
             if os.environ.get("MEMRIFT_DISABLE_LINEAR_BWD_PRE", "1") != "1":
@@ -1466,7 +1671,7 @@ class MegatronDynamicLoader:
                 for tm, _g in mod2group.values():
                     tm.register_full_backward_pre_hook(lpre)
                     tm.register_full_backward_hook(lpost)
-        
+
         if self.print_debug:
             print(f"[MemRift] Installed hooks for {len(self.layer_names)} layers")
 
@@ -1476,7 +1681,7 @@ class MegatronDynamicLoader:
         torch.cuda.reset_peak_memory_stats(self.device)
         torch.cuda.empty_cache()
 
-    def get_memory_stats(self) -> Dict[str, float]:
+    def get_memory_stats(self) -> dict[str, float]:
         """Get memory statistics for monitoring."""
         sm_gpu_bytes = sum(cp._sm_gpu.numel() for cp in self.all_cps if cp._sm_gpu is not None)
         exp_bytes = sum(len(cp.exp_mv) for cp in self.all_cps if cp.exp_mv is not None)

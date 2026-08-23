@@ -1,12 +1,12 @@
-from contextlib import contextmanager
-from typing import Dict, List, Optional, Set, Any
 import functools
 import weakref
+from contextlib import contextmanager
+from typing import Any
 
 import torch
 import torch.nn as nn
 
-from flagscale.compress.memrift.async_compressor import PlaceHolderToken, AsyncCompressor
+from flagscale.compress.memrift.async_compressor import AsyncCompressor, PlaceHolderToken
 from flagscale.compress.memrift.megatron_dynamic_loader import (
     WeightPlaceholder,
     _lookup_weight_group,
@@ -18,7 +18,7 @@ _pack_diag_placeholder = [0]
 _pack_diag_other = [0]
 
 
-def _should_compress_activation(t: torch.Tensor, skip_storage_ptrs: Optional[Set[int]] = None) -> bool:
+def _should_compress_activation(t: torch.Tensor, skip_storage_ptrs: set[int] | None = None) -> bool:
     if not t.is_cuda or t.numel() == 0:
         return False
     if t.dtype not in (torch.float32, torch.bfloat16):
@@ -44,6 +44,7 @@ def _unpack(tok: Any, compressor: AsyncCompressor):
         from flagscale.compress.memrift.megatron_dynamic_loader import (
             unpack_weight_for_backward,
         )
+
         weight = unpack_weight_for_backward(group)
         if weight.numel() == 0:
             raise RuntimeError(
@@ -63,6 +64,10 @@ def _unpack(tok: Any, compressor: AsyncCompressor):
                 compressor.decompress_async(tok, tok.future)
                 tok.future = None
             tok.ready_evt.wait()
+            if tok.error is not None:
+                raise RuntimeError("MemRift activation decompression failed") from tok.error
+            if tok.decomped_data is None:
+                raise RuntimeError("MemRift activation decompression completed without a tensor")
             tok.decomped_data.record_stream(torch.cuda.current_stream())
             tok._clear_after_recover()
         else:
@@ -80,7 +85,7 @@ class DecoderLayerWrapper(nn.Module):
         compressor: AsyncCompressor,
         use_async: bool,
         release_after_unpack: bool = True,
-        skip_storage_ptrs: Optional[Set[int]] = None,
+        skip_storage_ptrs: set[int] | None = None,
         do_empty: bool = False,
         compress_activations: bool = True,
     ):
@@ -96,19 +101,40 @@ class DecoderLayerWrapper(nn.Module):
         self.compress_activations = compress_activations
 
         self.register_load_state_dict_pre_hook(self._load_state_dict_pre_hook)
+        # register_state_dict_post_hook annotates the callable; a functools.partial
+        # is used because Python bound-method objects do not allow that attribute.
+        self._memrift_state_dict_post_hook = functools.partial(self._state_dict_post_hook)
+        self.register_state_dict_post_hook(self._memrift_state_dict_post_hook)
         self.register_full_backward_pre_hook(self._bwd_pre_hook)
         self.register_full_backward_hook(self._bwd_hook)
+
+    def _state_dict_post_hook(
+        self,
+        _module: nn.Module,
+        state_dict: dict[str, Any],
+        prefix: str,
+        _local_metadata: dict | None,
+    ) -> None:
+        """Expose the wrapped layer under its original checkpoint key names."""
+        layer_prefix = prefix + "layer."
+        for key in list(state_dict.keys()):
+            if not key.startswith(layer_prefix):
+                continue
+            original_key = prefix + key[len(layer_prefix) :]
+            if original_key in state_dict:
+                raise RuntimeError(f"MemRift checkpoint key collision: {key!r} -> {original_key!r}")
+            state_dict[original_key] = state_dict.pop(key)
 
     def _load_state_dict_pre_hook(
         self,
         _module: nn.Module,
-        state_dict: Dict[str, Any],
+        state_dict: dict[str, Any],
         prefix: str,
-        _local_metadata: Optional[dict],
+        _local_metadata: dict | None,
         _strict: bool,
-        _missing_keys: List[str],
-        _unexpected_keys: List[str],
-        _errors: List[Any],
+        _missing_keys: list[str],
+        _unexpected_keys: list[str],
+        _errors: list[Any],
     ):
         """Map checkpoint keys for the original layer into this wrapper's layer."""
         layer_prefix = prefix + "layer."
@@ -121,12 +147,24 @@ class DecoderLayerWrapper(nn.Module):
         for key in list(state_dict.keys()):
             if not key.startswith(prefix) or key.startswith(layer_prefix):
                 continue
-            suffix = key[len(prefix):]
+            suffix = key[len(prefix) :]
             if suffix.endswith(streamed_weight_suffixes):
                 continue
             new_key = layer_prefix + suffix
             if new_key not in state_dict:
                 state_dict[new_key] = state_dict[key]
+
+    def sharded_state_dict(self, *args, **kwargs):
+        """Delegate distributed-checkpoint layout to the original Megatron layer."""
+        sharded_state_dict = getattr(self.layer, "sharded_state_dict", None)
+        if sharded_state_dict is None:
+            raise RuntimeError(
+                f"Wrapped layer {type(self.layer).__name__} does not provide "
+                "sharded_state_dict required by the selected checkpoint format"
+            )
+        # Keep the prefix passed for the wrapper itself; adding ``layer.`` here
+        # would make MemRift checkpoints incompatible with ordinary Megatron.
+        return sharded_state_dict(*args, **kwargs)
 
     def forward(self, *inp, **kw):
         self.tokens.clear()
@@ -209,11 +247,11 @@ class DecoderLayerWrapper(nn.Module):
 
 @contextmanager
 def activation_compression_context(
-    compressor: Optional[AsyncCompressor] = None,
+    compressor: AsyncCompressor | None = None,
     use_async: bool = False,
     release_after_unpack: bool = True,
     zstd_level: int = 18,
-    skip_storage_ptrs: Optional[Set[int]] = None,
+    skip_storage_ptrs: set[int] | None = None,
 ):
     if compressor is None:
         compressor = AsyncCompressor(

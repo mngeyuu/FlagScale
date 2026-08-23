@@ -8,11 +8,12 @@ Provides:
 - release_pin(tensor): Release pinned memory back to pool
 - release_cuda(tensor): Release CUDA memory back to pool
 """
-from importlib import import_module
+
 import os
 import sys
-from types import ModuleType
 import warnings
+from importlib import import_module
+from types import ModuleType
 
 # Try multiple import methods
 _ext = None
@@ -62,6 +63,7 @@ if not _AVAILABLE:
         if pkg_dir not in sys.path:
             sys.path.insert(0, pkg_dir)
         import _ext as _ext_module
+
         _ext = _ext_module
         _AVAILABLE = _is_valid_extension(_ext)
     except ImportError:
@@ -76,11 +78,11 @@ def is_available():
 def split(t, stream_ptr):
     """
     Split a bf16/fp32 tensor into exponent and sign-mantissa components.
-    
+
     Args:
         t: Input tensor (bf16 or fp32, on CUDA)
         stream_ptr: CUDA stream pointer (from stream.cuda_stream)
-    
+
     Returns:
         (exp, sm): Tuple of uint8 tensors
             - exp: Exponent bytes (CPU pinned memory)
@@ -115,7 +117,7 @@ def split_copy(t, stream_ptr):
 def merge(exp, sm, size, stride, offset, dtype, stream_ptr):
     """
     Merge exponent and sign-mantissa components back to original tensor.
-    
+
     Args:
         exp: Exponent uint8 tensor (pinned CPU or CUDA)
         sm: Sign-mantissa uint8 tensor (CUDA)
@@ -124,7 +126,7 @@ def merge(exp, sm, size, stride, offset, dtype, stream_ptr):
         offset: Storage offset
         dtype: Output dtype (torch.bfloat16 or torch.float32)
         stream_ptr: CUDA stream pointer
-    
+
     Returns:
         Reconstructed tensor
     """
@@ -136,11 +138,11 @@ def merge(exp, sm, size, stride, offset, dtype, stream_ptr):
 def acquire_pin(numel, dtype):
     """
     Acquire a pinned memory tensor from the pool.
-    
+
     Args:
         numel: Number of elements
         dtype: Tensor dtype
-    
+
     Returns:
         Pinned memory tensor
     """
@@ -152,7 +154,7 @@ def acquire_pin(numel, dtype):
 def release_pin(t):
     """
     Release a pinned memory tensor back to the pool.
-    
+
     Args:
         t: Tensor to release
     """
@@ -164,7 +166,7 @@ def release_pin(t):
 def release_cuda(t):
     """
     Release a CUDA tensor back to the pool.
-    
+
     Args:
         t: Tensor to release
     """

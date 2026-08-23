@@ -14,17 +14,18 @@ Usage:
     - memrift_compressed_weight_dir: /path/to/compressed_weights
 """
 
+from . import ops
 from .format import (
+    load_index,
     read_compressed_weight,
     write_compressed_weight,
-    load_index,
 )
-
 from .train_hooks import inject_memrift_if_configured
 
 __all__ = [
     "read_compressed_weight",
-    "write_compressed_weight", 
+    "write_compressed_weight",
     "load_index",
     "inject_memrift_if_configured",
+    "ops",
 ]

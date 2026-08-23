@@ -10,28 +10,30 @@ Format: split_zstd
 
 Supported dtypes: bfloat16, float32
 """
+
 import json
 import os
 import struct
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Any
 
 import numpy as np
 import torch
 
 try:
     import zstandard as zstd
+
     ZSTD_AVAILABLE = True
 except ImportError:
     ZSTD_AVAILABLE = False
 
 
-def load_index(comp_dir: str) -> List[Dict[str, Any]]:
+def load_index(comp_dir: str) -> list[dict[str, Any]]:
     """
     Load the index.json file from a compressed weight directory.
-    
+
     Args:
         comp_dir: Path to compressed weight directory
-        
+
     Returns:
         List of weight entries, each containing:
         - name: Original parameter name
@@ -47,17 +49,17 @@ def load_index(comp_dir: str) -> List[Dict[str, Any]]:
 
 def read_compressed_weight(
     comp_dir: str,
-    entry: Dict[str, Any],
+    entry: dict[str, Any],
     device: torch.device = torch.device("cpu"),
-) -> Tuple[torch.Tensor, bytes, torch.dtype]:
+) -> tuple[torch.Tensor, bytes, torch.dtype]:
     """
     Read a single compressed weight from disk.
-    
+
     Args:
         comp_dir: Path to compressed weight directory
         entry: Weight entry from index.json
         device: Device to place sm_gpu tensor (only for split_zstd scheme)
-        
+
     Returns:
         For split_zstd scheme:
             (sm_gpu, exp_bytes, dtype): sm tensor on device, compressed exp bytes, dtype
@@ -67,25 +69,35 @@ def read_compressed_weight(
     file_path = os.path.join(comp_dir, entry["file"])
     dtype_str = entry["dtype"]
     dtype = torch.bfloat16 if dtype_str == "bfloat16" else torch.float32
-    
+
     if entry["scheme"] == "split_zstd":
         with open(file_path, "rb") as f:
             # Read numel as 8-byte uint64 (new format)
             numel_bytes = f.read(8)
+            if len(numel_bytes) != 8:
+                raise ValueError(f"Truncated numel header in {file_path}")
             numel = struct.unpack("<Q", numel_bytes)[0]
-            
+            expected_numel = int(np.prod(entry["shape"]))
+            if numel != expected_numel:
+                raise ValueError(
+                    f"numel mismatch for {entry['name']}: file={numel}, index={expected_numel}"
+                )
+
             # Calculate sm_bytes size
             sm_size = numel * (1 if dtype_str == "bfloat16" else 3)
-            
+
             # Read sm bytes
-            sm_bytes = np.frombuffer(f.read(sm_size), dtype=np.uint8)
+            sm_payload = f.read(sm_size)
+            if len(sm_payload) != sm_size:
+                raise ValueError(f"Truncated sign/mantissa payload in {file_path}")
+            sm_bytes = np.frombuffer(sm_payload, dtype=np.uint8)
             sm_gpu = torch.as_tensor(sm_bytes, dtype=torch.uint8, device=device)
-            
+
             # Read remaining as compressed exponent
             exp_bytes = f.read()
-            
+
         return sm_gpu, exp_bytes, dtype
-        
+
     elif entry["scheme"] == "raw_torch":
         tensor = torch.load(file_path, map_location=device)
         return tensor, None, dtype
@@ -101,7 +113,7 @@ def write_compressed_weight(
 ) -> None:
     """
     Write a single compressed weight to disk.
-    
+
     Args:
         out_path: Output file path
         sm_cpu: Sign+mantissa bytes as numpy array
@@ -123,17 +135,17 @@ def decompress_exponent(
 ) -> np.ndarray:
     """
     Decompress exponent bytes using zstd.
-    
+
     Args:
         exp_bytes: Zstd-compressed exponent bytes
         numel: Expected number of elements
-        
+
     Returns:
         Decompressed exponent as numpy uint8 array
     """
     if not ZSTD_AVAILABLE:
         raise RuntimeError("zstandard not installed. Install with: pip install zstandard")
-    
+
     dctx = zstd.ZstdDecompressor()
     decompressed = dctx.decompress(exp_bytes, max_output_size=numel)
     return np.frombuffer(decompressed, dtype=np.uint8)
@@ -145,17 +157,17 @@ def compress_exponent(
 ) -> bytes:
     """
     Compress exponent bytes using zstd.
-    
+
     Args:
         exp_cpu: Exponent bytes as numpy uint8 array
         level: Zstd compression level (1-22, default 18)
-        
+
     Returns:
         Compressed bytes
     """
     if not ZSTD_AVAILABLE:
         raise RuntimeError("zstandard not installed. Install with: pip install zstandard")
-    
+
     cctx = zstd.ZstdCompressor(level=level, write_checksum=False)
     return cctx.compress(exp_cpu.tobytes())
 
@@ -163,16 +175,16 @@ def compress_exponent(
 def reconstruct_bf16_cpu(
     sm_bytes: np.ndarray,
     exp_bytes: np.ndarray,
-    shape: List[int],
+    shape: list[int],
 ) -> torch.Tensor:
     """
     Reconstruct bfloat16 tensor from split components (CPU-only, for verification).
-    
+
     Args:
         sm_bytes: Sign+mantissa uint8 array
         exp_bytes: Exponent uint8 array
         shape: Target shape
-        
+
     Returns:
         Reconstructed bfloat16 tensor
     """
@@ -180,19 +192,19 @@ def reconstruct_bf16_cpu(
     sign_u16 = (sm_u16 & 0x80) << 8  # bit7 → bit15
     mant_u16 = sm_u16 & 0x7F
     exp_u16 = exp_bytes.astype(np.uint16) << 7
-    
+
     recon_u16 = sign_u16 | exp_u16 | mant_u16
     recon_bf16 = torch.from_numpy(recon_u16).view(torch.bfloat16)
     return recon_bf16.view(shape)
 
 
-def get_layer_name_from_param(param_name: str) -> Optional[str]:
+def get_layer_name_from_param(param_name: str) -> str | None:
     """
     Extract layer name (e.g., 'model.layers.0') from parameter name.
-    
+
     Args:
         param_name: Full parameter name like 'model.layers.0.self_attn.q_proj.weight'
-        
+
     Returns:
         Layer prefix like 'model.layers.0', or None if not a layer parameter
     """
@@ -201,7 +213,7 @@ def get_layer_name_from_param(param_name: str) -> Optional[str]:
         if part == "layers" and i + 1 < len(parts):
             try:
                 int(parts[i + 1])  # Check if next part is layer index
-                return ".".join(parts[:i + 2])
+                return ".".join(parts[: i + 2])
             except ValueError:
                 pass
     return None

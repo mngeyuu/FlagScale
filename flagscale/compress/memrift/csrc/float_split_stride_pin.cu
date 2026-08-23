@@ -1,15 +1,16 @@
 /**
  * float_split_stride_pin.cu
- * 
+ *
  * CUDA kernels for bf16/fp32 float split/merge operations.
  * Used by MemRift for compressed weight/activation storage.
- * 
+ *
  * Split format:
  * - bf16: exp (8-bit) + sign_mantissa (8-bit: 1 sign + 7 mantissa)
  * - fp32: exp (8-bit) + sign_mantissa (24-bit: 1 sign + 23 mantissa)
  */
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <c10/cuda/CUDAGuard.h>
@@ -302,7 +303,7 @@ __global__ void unpack_fp32_kernel_vec2(const uint8_t* __restrict__ exp_in,
     uint32_t bits = (sign << 31)
                   | (static_cast<uint32_t>(__ldg(& exp_in[idx])) << 23)
                   |  mant;
-    
+
     int64_t off = ix.offset(idx);
     reinterpret_cast<uint32_t*>(out)[ off ] = bits;
 
@@ -331,13 +332,14 @@ std::vector<at::Tensor> pack_tensor(const at::Tensor& t, unsigned long long stre
     TORCH_CHECK(t.is_cuda(), "input must be CUDA");
     TORCH_CHECK(t.scalar_type()==at::kFloat || t.scalar_type()==at::kBFloat16,
                 "dtype must be fp32 / bf16");
-    
+    TORCH_CHECK(t.dim() <= 4, "float_split_stride_pin supports tensors with at most 4 dimensions");
+
     int dev_idx = t.device().index();
     TORCH_CHECK(dev_idx >= 0, "sm must be on CUDA");
     cudaStream_t  raw = reinterpret_cast<cudaStream_t>(stream_ptr);
     c10::cuda::CUDAStream s = c10::cuda::getStreamFromExternal(raw, dev_idx);
     c10::cuda::CUDAStreamGuard guard{s};
-                                                                                                                                                        
+
     const int64_t N = t.numel();
     dim3 grid = grid_for(N);
 
@@ -362,7 +364,7 @@ std::vector<at::Tensor> pack_tensor(const at::Tensor& t, unsigned long long stre
                 dev_ptr,
                 sm.data_ptr<uint8_t>(), N);
     } else {    // bf16
-        if (ix.is_contig) 
+        if (ix.is_contig)
             pack_bf16_kernel_vec2<4><<<grid,256,0,raw>>>(
                 reinterpret_cast<const uint16_t*>(t.data_ptr<at::BFloat16>()),
                 ix,
@@ -375,6 +377,7 @@ std::vector<at::Tensor> pack_tensor(const at::Tensor& t, unsigned long long stre
                 dev_ptr,
                 sm.data_ptr<uint8_t>(), N);
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {exp_host, sm};
 }
 
@@ -382,6 +385,7 @@ std::vector<at::Tensor> pack_tensor_copy(const at::Tensor& t, unsigned long long
     TORCH_CHECK(t.is_cuda(), "input must be CUDA");
     TORCH_CHECK(t.scalar_type()==at::kFloat || t.scalar_type()==at::kBFloat16,
                 "dtype must be fp32 / bf16");
+    TORCH_CHECK(t.dim() <= 4, "float_split_stride_pin supports tensors with at most 4 dimensions");
 
     int dev_idx = t.device().index();
     TORCH_CHECK(dev_idx >= 0, "input tensor must be on CUDA");
@@ -425,6 +429,7 @@ std::vector<at::Tensor> pack_tensor_copy(const at::Tensor& t, unsigned long long
                 sm.data_ptr<uint8_t>(), N);
     }
 
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     cudaError_t err = cudaMemcpyAsync(
         exp_host.data_ptr<uint8_t>(),
         exp_gpu.data_ptr<uint8_t>(),
@@ -458,11 +463,13 @@ at::Tensor unpack_tensor(at::Tensor exp,
                          std::vector<int64_t> sizes,
                          std::vector<int64_t> strides,
                          int64_t storage_offset,
-                         c10::ScalarType dtype, 
+                         c10::ScalarType dtype,
                          unsigned long long stream_ptr) {
 
     TORCH_CHECK(sm.is_cuda(), "sm must be CUDA uint8");
     TORCH_CHECK(dtype == at::kFloat || dtype == at::kBFloat16, "dtype mismatch");
+    TORCH_CHECK(sizes.size() <= 4, "float_split_stride_pin supports at most 4 dimensions");
+    TORCH_CHECK(sizes.size() == strides.size(), "sizes and strides must have equal length");
 
     int dev_idx = sm.device().index();
     TORCH_CHECK(dev_idx >= 0, "sm must be on CUDA");
@@ -490,7 +497,7 @@ at::Tensor unpack_tensor(at::Tensor exp,
             exp_dev_ptr = tmp_gpu_exp->data_ptr<uint8_t>();
         }
     }
-    
+
     // allocate output tensor (原 stride)
     const int64_t need = required_storage(storage_offset, sizes, strides);
     const int64_t N = exp.numel();
@@ -531,6 +538,7 @@ at::Tensor unpack_tensor(at::Tensor exp,
                 reinterpret_cast<uint16_t*>(out.data_ptr<at::BFloat16>()),
                 N);
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     out.record_stream(s);
     return out;
 }
@@ -548,7 +556,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("exp"), py::arg("sm"),
           py::arg("sizes"), py::arg("strides"), py::arg("storage_offset"),
           py::arg("dtype"), py::arg("stream_ptr"));
-    
+
     m.def("acquire_pin", [](int64_t numel, c10::ScalarType dtype){
             return Pool::inst().get(numel, dtype, -1, /*pinned=*/true, 0);
         });

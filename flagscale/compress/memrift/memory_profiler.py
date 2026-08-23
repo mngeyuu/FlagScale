@@ -10,12 +10,10 @@ MemRift 训练显存分解 Profiler
   在 train_hooks.py 的 inject_memrift_if_configured 中调用 install_memory_profiler()
   当 args.memrift_profile_memory == True 时自动启用
 """
-import os
-import json
+
+from typing import Any
+
 import torch
-import torch.nn as nn
-from collections import OrderedDict
-from typing import List, Optional, Any, Dict
 
 MB = 1024.0 * 1024.0
 
@@ -48,12 +46,14 @@ class MemRiftMemoryProfiler:
         torch.cuda.synchronize()
         allocated = torch.cuda.memory_allocated() / MB
         peak = torch.cuda.max_memory_allocated() / MB
-        self._iter_records.append({
-            "event": event,
-            "layer": layer_idx,
-            "allocated_mb": allocated,
-            "peak_mb": peak,
-        })
+        self._iter_records.append(
+            {
+                "event": event,
+                "layer": layer_idx,
+                "allocated_mb": allocated,
+                "peak_mb": peak,
+            }
+        )
 
     def on_iter_start(self):
         """在每轮 iteration 开始时调用（forward 之前）"""
@@ -63,12 +63,14 @@ class MemRiftMemoryProfiler:
         torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
         allocated = torch.cuda.memory_allocated() / MB
-        self._iter_records.append({
-            "event": "iter_start",
-            "layer": -1,
-            "allocated_mb": allocated,
-            "peak_mb": allocated,
-        })
+        self._iter_records.append(
+            {
+                "event": "iter_start",
+                "layer": -1,
+                "allocated_mb": allocated,
+                "peak_mb": allocated,
+            }
+        )
 
     def on_iter_end(self):
         """在每轮 iteration 结束时调用（backward + optimizer step 之后）"""
@@ -77,12 +79,14 @@ class MemRiftMemoryProfiler:
         torch.cuda.synchronize()
         allocated = torch.cuda.memory_allocated() / MB
         peak = torch.cuda.max_memory_allocated() / MB
-        self._iter_records.append({
-            "event": "iter_end",
-            "layer": -1,
-            "allocated_mb": allocated,
-            "peak_mb": peak,
-        })
+        self._iter_records.append(
+            {
+                "event": "iter_end",
+                "layer": -1,
+                "allocated_mb": allocated,
+                "peak_mb": peak,
+            }
+        )
         self._all_iters.append(self._iter_records)
         self._current_iter += 1
         if self._current_iter >= self.profile_iters:
@@ -111,22 +115,26 @@ class MemRiftMemoryProfiler:
 
             def make_fwd_pre(layer_idx):
                 def hook(mod, inp):
-                    self._log(f"fwd_pre", layer_idx)
+                    self._log("fwd_pre", layer_idx)
+
                 return hook
 
             def make_fwd_post(layer_idx):
                 def hook(mod, inp, out):
-                    self._log(f"fwd_post", layer_idx)
+                    self._log("fwd_post", layer_idx)
+
                 return hook
 
             def make_bwd_pre(layer_idx):
                 def hook(mod, grad_out):
-                    self._log(f"bwd_pre", layer_idx)
+                    self._log("bwd_pre", layer_idx)
+
                 return hook
 
             def make_bwd_post(layer_idx):
                 def hook(mod, grad_in, grad_out):
-                    self._log(f"bwd_post", layer_idx)
+                    self._log("bwd_post", layer_idx)
+
                 return hook
 
             # 使用 prepend=False 确保在 MemRift hooks 之后执行
@@ -136,8 +144,10 @@ class MemRiftMemoryProfiler:
             self._handles.append(layer.register_full_backward_hook(make_bwd_post(idx)))
 
         if self.rank == 0:
-            print(f"[MemProfiler] 已安装 {len(decoder_layers)} 层 × 4 显存追踪 hooks，"
-                  f"将在前 {self.profile_iters} 轮 iteration 采集数据")
+            print(
+                f"[MemProfiler] 已安装 {len(decoder_layers)} 层 × 4 显存追踪 hooks，"
+                f"将在前 {self.profile_iters} 轮 iteration 采集数据"
+            )
 
     def detach(self):
         for h in self._handles:
@@ -155,9 +165,9 @@ class MemRiftMemoryProfiler:
             return
 
         iter_idx = len(self._all_iters) - 1
-        print(f"\n{'='*78}")
+        print(f"\n{'=' * 78}")
         print(f"  MemRift + LoRA 显存分解报告（Iteration {iter_idx}）")
-        print(f"{'='*78}")
+        print(f"{'=' * 78}")
 
         # 提取关键节点
         iter_start = next((r for r in records if r["event"] == "iter_start"), None)
@@ -172,21 +182,25 @@ class MemRiftMemoryProfiler:
         overall_peak = iter_end["peak_mb"] if iter_end else 0
 
         # ── 逐层前向 ──
-        print(f"\n{'─'*78}")
-        print(f"  逐层前向传播 (MemRift: 每层 物化权重 → 计算 → 释放权重 + 压缩激活)")
-        print(f"{'─'*78}")
+        print(f"\n{'─' * 78}")
+        print("  逐层前向传播 (MemRift: 每层 物化权重 → 计算 → 释放权重 + 压缩激活)")
+        print(f"{'─' * 78}")
         print(f"  迭代前稳态基线: {baseline:.1f} MB (LoRA + optimizer + sm_gpu 等)")
-        print(f"  {'Layer':<8} {'fwd_pre(MB)':>12} {'fwd_post(MB)':>13} {'Δ(MB)':>10} {'Δ累积(MB)':>12}")
-        print(f"  {'─'*8} {'─'*12} {'─'*13} {'─'*10} {'─'*12}")
+        print(
+            f"  {'Layer':<8} {'fwd_pre(MB)':>12} {'fwd_post(MB)':>13} {'Δ(MB)':>10} {'Δ累积(MB)':>12}"
+        )
+        print(f"  {'─' * 8} {'─' * 12} {'─' * 13} {'─' * 10} {'─' * 12}")
 
         for pre, post in zip(fwd_pres, fwd_posts):
             delta = post["allocated_mb"] - pre["allocated_mb"]
             cumul = post["allocated_mb"] - baseline
-            print(f"  L{pre['layer']:02d}    "
-                  f"{pre['allocated_mb']:>12.1f} "
-                  f"{post['allocated_mb']:>13.1f} "
-                  f"{delta:>+10.1f} "
-                  f"{cumul:>12.1f}")
+            print(
+                f"  L{pre['layer']:02d}    "
+                f"{pre['allocated_mb']:>12.1f} "
+                f"{post['allocated_mb']:>13.1f} "
+                f"{delta:>+10.1f} "
+                f"{cumul:>12.1f}"
+            )
 
         fwd_end = fwd_posts[-1]["allocated_mb"] if fwd_posts else baseline
         fwd_activation_total = fwd_end - baseline
@@ -194,64 +208,76 @@ class MemRiftMemoryProfiler:
         print(f"  前向激活总增量 = {fwd_activation_total:.1f} MB")
 
         # ── 逐层反向 ──
-        print(f"\n{'─'*78}")
-        print(f"  逐层反向传播 (MemRift: 每层 物化权重 + 解压激活 → 计算梯度 → 释放)")
-        print(f"{'─'*78}")
+        print(f"\n{'─' * 78}")
+        print("  逐层反向传播 (MemRift: 每层 物化权重 + 解压激活 → 计算梯度 → 释放)")
+        print(f"{'─' * 78}")
         print(f"  {'Layer':<8} {'bwd_pre(MB)':>12} {'bwd_post(MB)':>13} {'Δ(MB)':>10}")
-        print(f"  {'─'*8} {'─'*12} {'─'*13} {'─'*10}")
+        print(f"  {'─' * 8} {'─' * 12} {'─' * 13} {'─' * 10}")
 
         for pre, post in zip(bwd_pres, bwd_posts):
             delta = post["allocated_mb"] - pre["allocated_mb"]
-            print(f"  L{pre['layer']:02d}    "
-                  f"{pre['allocated_mb']:>12.1f} "
-                  f"{post['allocated_mb']:>13.1f} "
-                  f"{delta:>+10.1f}")
-
-        bwd_end = bwd_posts[-1]["allocated_mb"] if bwd_posts else fwd_end
+            print(
+                f"  L{pre['layer']:02d}    "
+                f"{pre['allocated_mb']:>12.1f} "
+                f"{post['allocated_mb']:>13.1f} "
+                f"{delta:>+10.1f}"
+            )
 
         # ── 汇总 ──
         fwd_peak = max(r["allocated_mb"] for r in records if r["event"].startswith("fwd"))
         bwd_peak = max(r["allocated_mb"] for r in records if r["event"].startswith("bwd"))
         grad_and_misc = overall_peak - fwd_end  # backward 过程中超出 forward 结束的部分
 
-        print(f"\n{'─'*78}")
-        print(f"  显存分解汇总")
-        print(f"{'─'*78}")
-        print(f"  ┌───────────────────────────────────────────────────────────┐")
+        print(f"\n{'─' * 78}")
+        print("  显存分解汇总")
+        print(f"{'─' * 78}")
+        print("  ┌───────────────────────────────────────────────────────────┐")
         print(f"  │ 稳态基线 (LoRA + optimizer + sm_gpu)    {baseline:>10.1f} MB │")
         print(f"  │ 前向激活增量 (压缩后残留 GPU)           {fwd_activation_total:>10.1f} MB │")
         print(f"  │ 反向临时 + 梯度 (peak - fwd_end)        {grad_and_misc:>10.1f} MB │")
-        print(f"  ├───────────────────────────────────────────────────────────┤")
+        print("  ├───────────────────────────────────────────────────────────┤")
         print(f"  │ 前向过程 peak allocated                  {fwd_peak:>10.1f} MB │")
         print(f"  │ 反向过程 peak allocated                  {bwd_peak:>10.1f} MB │")
         print(f"  │ 整轮 peak (max_memory_allocated)         {overall_peak:>10.1f} MB │")
-        print(f"  ├───────────────────────────────────────────────────────────┤")
+        print("  ├───────────────────────────────────────────────────────────┤")
         if overall_peak > 0:
-            print(f"  │ 稳态基线 / 峰值                         {baseline/overall_peak*100:>9.1f}% │")
-            print(f"  │ 前向激活 / 峰值                         {fwd_activation_total/overall_peak*100:>9.1f}% │")
-            print(f"  │ 反向临时+梯度 / 峰值                   {grad_and_misc/overall_peak*100:>9.1f}% │")
-        print(f"  └───────────────────────────────────────────────────────────┘")
+            print(
+                f"  │ 稳态基线 / 峰值                         {baseline / overall_peak * 100:>9.1f}% │"
+            )
+            print(
+                f"  │ 前向激活 / 峰值                         {fwd_activation_total / overall_peak * 100:>9.1f}% │"
+            )
+            print(
+                f"  │ 反向临时+梯度 / 峰值                   {grad_and_misc / overall_peak * 100:>9.1f}% │"
+            )
+        print("  └───────────────────────────────────────────────────────────┘")
 
         # ── 峰值组成（稳态分解：sm_gpu / LoRA / 优化器 / 梯度缓冲 等）──
-        comp = self._estimate_peak_components(baseline, fwd_activation_total, grad_and_misc, overall_peak)
-        print(f"\n{'─'*78}")
-        print(f"  峰值组成 (Peak composition)")
-        print(f"{'─'*78}")
-        print(f"  ┌───────────────────────────────────────────────────────────┐")
+        comp = self._estimate_peak_components(
+            baseline, fwd_activation_total, grad_and_misc, overall_peak
+        )
+        print(f"\n{'─' * 78}")
+        print("  峰值组成 (Peak composition)")
+        print(f"{'─' * 78}")
+        print("  ┌───────────────────────────────────────────────────────────┐")
         print(f"  │ 稳态基线 (总)                         {comp['baseline_mb']:>10.1f} MB │")
         if comp.get("sm_gpu_mb") is not None:
             print(f"  │   ├─ sm_gpu (常驻, sign+mantissa)        {comp['sm_gpu_mb']:>10.1f} MB │")
         if comp.get("lora_mb") is not None:
             print(f"  │   ├─ LoRA 参数                         {comp['lora_mb']:>10.1f} MB │")
         if comp.get("other_steady_mb") is not None:
-            print(f"  │   └─ 其它 (优化器/梯度缓冲/embed 等)     {comp['other_steady_mb']:>10.1f} MB │")
+            print(
+                f"  │   └─ 其它 (优化器/梯度缓冲/embed 等)     {comp['other_steady_mb']:>10.1f} MB │"
+            )
         print(f"  │ 前向激活增量                           {comp['fwd_activation_mb']:>10.1f} MB │")
         print(f"  │ 反向梯度 + 临时                        {comp['grad_misc_mb']:>10.1f} MB │")
-        print(f"  ├───────────────────────────────────────────────────────────┤")
+        print("  ├───────────────────────────────────────────────────────────┤")
         print(f"  │ 整轮峰值                              {comp['peak_mb']:>10.1f} MB │")
-        if comp['peak_mb'] > 0:
-            print(f"  │ 占比: 稳态 {comp['baseline_mb']/comp['peak_mb']*100:.0f}%  激活 {comp['fwd_activation_mb']/comp['peak_mb']*100:.0f}%  反向 {comp['grad_misc_mb']/comp['peak_mb']*100:.0f}% │")
-        print(f"  └───────────────────────────────────────────────────────────┘")
+        if comp["peak_mb"] > 0:
+            print(
+                f"  │ 占比: 稳态 {comp['baseline_mb'] / comp['peak_mb'] * 100:.0f}%  激活 {comp['fwd_activation_mb'] / comp['peak_mb'] * 100:.0f}%  反向 {comp['grad_misc_mb'] / comp['peak_mb'] * 100:.0f}% │"
+            )
+        print("  └───────────────────────────────────────────────────────────┘")
         if comp.get("exp_cpu_mb") is not None:
             print(f"  (exp 压缩在 CPU: {comp['exp_cpu_mb']:.1f} MB，不占 GPU 峰值)")
 
@@ -261,7 +287,7 @@ class MemRiftMemoryProfiler:
         fwd_activation_total: float,
         grad_and_misc: float,
         overall_peak: float,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """从当前 model 估计稳态基线组成：sm_gpu、LoRA、其它；以及 exp CPU 占用。"""
         comp = {
             "baseline_mb": baseline,
@@ -275,14 +301,20 @@ class MemRiftMemoryProfiler:
 
         if self._model_ref is not None:
             try:
-                model = self._model_ref.module if hasattr(self._model_ref, "module") else self._model_ref
+                model = (
+                    self._model_ref.module
+                    if hasattr(self._model_ref, "module")
+                    else self._model_ref
+                )
                 sm_gpu_bytes = 0
                 lora_numel = 0
                 exp_bytes = 0
                 for name, param in model.named_parameters():
                     # CompressedParam: _sm_gpu on GPU, exp on CPU
                     if type(param).__name__ == "CompressedParam":
-                        if getattr(param, "_sm_gpu", None) is not None and isinstance(param._sm_gpu, torch.Tensor):
+                        if getattr(param, "_sm_gpu", None) is not None and isinstance(
+                            param._sm_gpu, torch.Tensor
+                        ):
                             sm_gpu_bytes += param._sm_gpu.numel() * param._sm_gpu.element_size()
                         if getattr(param, "exp_mv", None) is not None:
                             exp_bytes += len(param.exp_mv)
@@ -314,15 +346,15 @@ class MemRiftMemoryProfiler:
 
 # ── 全局实例管理 ──
 
-_profiler_instance: Optional[MemRiftMemoryProfiler] = None
+_profiler_instance: MemRiftMemoryProfiler | None = None
 
 
-def get_memory_profiler() -> Optional[MemRiftMemoryProfiler]:
+def get_memory_profiler() -> MemRiftMemoryProfiler | None:
     return _profiler_instance
 
 
 def install_memory_profiler(
-    model_chunks: List,
+    model_chunks: list,
     num_layers: int = 22,
     profile_iters: int = 3,
     rank: int = 0,

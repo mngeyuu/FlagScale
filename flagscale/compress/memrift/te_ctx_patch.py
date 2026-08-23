@@ -24,6 +24,7 @@ Usage
 -----
 Call `patch_te_ctx_release()` once after `import transformer_engine`.
 """
+
 from __future__ import annotations
 
 import os
@@ -77,6 +78,7 @@ def patch_te_ctx_release() -> int:
     patched = 0
     try:
         from transformer_engine.pytorch.module.layernorm_mlp import _LayerNormMLP
+
         if _wrap_backward(_LayerNormMLP, ("fc1_weight", "fc2_weight"), "_LayerNormMLP"):
             patched += 1
     except ImportError:
@@ -84,6 +86,7 @@ def patch_te_ctx_release() -> int:
 
     try:
         from transformer_engine.pytorch.module.layernorm_linear import _LayerNormLinear
+
         if _wrap_backward(_LayerNormLinear, ("weight",), "_LayerNormLinear"):
             patched += 1
     except ImportError:
@@ -91,6 +94,7 @@ def patch_te_ctx_release() -> int:
 
     try:
         from transformer_engine.pytorch.module.linear import _Linear
+
         if _wrap_backward(_Linear, ("weight_object",), "_Linear"):
             patched += 1
     except ImportError:
